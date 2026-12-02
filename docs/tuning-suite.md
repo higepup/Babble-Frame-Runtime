@@ -29,6 +29,10 @@ babble ui            # or: babble ui train / remap / osc / debug
 It opens an SSH tunnel to the headset and opens `http://localhost:8099` in your browser; Ctrl+C closes it. The UI
 works the same in the [simulator](#simulator) on the PC.
 
+**In the headset**: Babble tab → Diagnostics → **Tuning Web UI** → **Open** opens the UI in Steam's browser in VR
+(or the desktop browser in Desktop Mode). That row also shows how to reach the UI from other devices: `babble ui` with
+the default setting, or the headset's address when the UI is open to the network.
+
 Security: the UI can see your cameras and change every setting, so by default you reach it only through the SSH
 tunnel. The setting is `web.bind` in `~/.config/babble-frame-runtime/config.json` on the headset:
 

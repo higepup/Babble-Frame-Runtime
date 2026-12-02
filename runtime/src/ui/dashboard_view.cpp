@@ -729,7 +729,8 @@ Rect DashboardView::render_button(Canvas &c, float right, float y, const std::st
 }
 
 // Draws an on/off setting row with a switch that a click near the switch changes.
-void DashboardView::render_switch_row(Canvas &c, float y, size_t index, const Choice &ch, float row_h) {
+void DashboardView::render_switch_row(Canvas &c, float y, size_t index, const Choice &ch, float row_h,
+                                      const Status *s) {
     const float W = float(c.width());
     const float tx = render_block(c, y, eye_page(ch.page) ? Icon::Eye : Icon::Camera, row_h);
     const bool on = ch.value != 0;
@@ -738,8 +739,18 @@ void DashboardView::render_switch_row(Canvas &c, float y, size_t index, const Ch
     const Rect hit{sw.x - 24, y, W - kMargin - (sw.x - 24), row_h};
     render_switch(c, sw, on, hovered(hit));
     hits_.push_back({Hit::Option, hit, index, on ? 0.0 : 1.0});
-    medium_.draw(c, tx, y + 48 - d, fit(medium_, ch.label, 26, hit.x - tx - 24), 26, kText);
-    regular_.draw(c, tx, y + 83 - d, fit(regular_, ch.hint, 21, hit.x - tx - 24), 21, kMuted);
+    float text_right = hit.x - 24;
+    if (s && on && ch.id == kWebEnabledId && !s->web_url.empty()) {
+        const Rect b = render_button(c, hit.x - 8, y + 28 - d, "Open", true);
+        hits_.push_back({Hit::OpenWeb, b});
+        text_right = b.x - 24;
+    }
+    const std::string *hint = &ch.hint;
+    if (s)
+        if (const auto live = s->choice_hints.find(ch.id); live != s->choice_hints.end())
+            hint = &live->second;
+    medium_.draw(c, tx, y + 48 - d, fit(medium_, ch.label, 26, text_right - tx), 26, kText);
+    regular_.draw(c, tx, y + 83 - d, fit(regular_, *hint, 21, text_right - tx), 21, kMuted);
 }
 
 // Draws the dataset capture row with its status, its main button and the Remove button.
@@ -839,7 +850,7 @@ void DashboardView::render_diagnostics(Canvas &c, const std::vector<Choice> &cho
     for (size_t i = 0; i < choices.size(); i++) {
         if (choices[i].page != ChoicePage::Diagnostics || !choices[i].boolean)
             continue;
-        render_switch_row(c, y, i, choices[i], kRow);
+        render_switch_row(c, y, i, choices[i], kRow, &s);
         y += kRow;
     }
     if (s.capture.state != CaptureRow::State::Hidden) {
@@ -1647,6 +1658,9 @@ DashboardView::ClickResult DashboardView::click(Point p) {
         case Hit::WriteDiagnostics:
             out.write_diagnostics = true;
             out.redraw = true;
+            break;
+        case Hit::OpenWeb:
+            out.open_web = true;
             break;
         case Hit::MouthSource:
             out.mouth_source = h.text;

@@ -42,8 +42,31 @@ the runtime serves) or in VR (the Babble tab):
 - **Personal face training:** prompted expressions, recorded and redone step by step, then a fast correction or a
   whole face model trained on the headset.
 
-Guide: [docs/tuning-suite.md](docs/tuning-suite.md). Building and installing the fork:
-[docs/building.md](docs/building.md).
+Guide: [docs/tuning-suite.md](docs/tuning-suite.md).
+
+### Installing this fork
+
+- **A release build:** on the headset, in Desktop Mode, in Konsole (this replaces any other Babble install):
+
+  ```
+  curl -fsSL https://raw.githubusercontent.com/higepup/Babble-Frame-Runtime/feature/tuning-suite/tools/get.sh | BABBLE_REPO=higepup/Babble-Frame-Runtime bash
+  ```
+
+  Fork builds update only from this fork's releases. The installer and the updater read releases without signing
+  in, so they work only while the repository is public; for a private repository, download the `.tar.xz` from its
+  Releases page, unpack it on the headset and run `./install.sh`.
+- **From source:** set up SSH to the headset, build on it with `babble build`, register it once with
+  `babble-setup`, then use `babble restart` after each build. The steps are in
+  [docs/building.md](docs/building.md).
+
+### Opening the tuning web UI
+
+- **In VR:** Babble tab → Diagnostics → **Tuning Web UI** → **Open**. It opens in Steam's browser on the headset.
+- **From a PC:** run `babble ui` (in WSL, or `wsl babble ui` in PowerShell). It opens an SSH tunnel and
+  `http://localhost:8099` in your browser.
+
+By default the UI accepts only connections from the headset itself (and so through the tunnel). To open it to
+your network, see [the guide](docs/tuning-suite.md#opening-the-tuning-web-ui).
 
 ## Install
 

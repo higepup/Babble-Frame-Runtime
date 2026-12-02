@@ -205,7 +205,13 @@ struct Status {
     std::vector<OutputModule> outputs{};
     std::string pc_address{}, output_error{};
     TrainView train{};   // The Train page (personal face model training).
+    // The tuning web UI address for a browser on the headset, or "" while the web UI is off. It shows the Open button
+    // on the row of the kWebEnabledId setting.
+    std::string web_url{};
 };
+
+// The setting that turns the tuning web UI on and off, whose row on the Diagnostics page also opens it.
+inline constexpr const char *kWebEnabledId = "/web/enabled";
 
 // A user setting that shows as a row of choices or as a switch, where id is its JSON pointer in the config.
 // The page that a setting shows on.
@@ -268,6 +274,7 @@ public:
         // "train_correction", "use_correction", "remove_correction", "train_model", "cancel_model", "use_model",
         // "new_session". The Redo group button records several steps in order, as "record:<id1>,<id2>,...".
         std::optional<std::string> train;
+        bool open_web = false;   // Open the tuning web UI in a browser on the headset.
     };
     // Finds the element at p in the last render.
     ClickResult click(Point p);
@@ -291,7 +298,7 @@ private:
             Cog, Back, Option, Toggle, Visualizer, Restart, MouthSource, OpenCameras, Camera, Refresh,
             OpenDiagnostics, Verbose, WriteDiagnostics, CapturePrimary, CaptureRemove, Update, OpenOutputs,
             OutputSetting, EditText, OpenEye, OpenMouth, OpenCameraOptions, OpenResolution, OpenEyeSources,
-            OpenEyeModifiers, OpenTrain, TrainAction, TrainPage
+            OpenEyeModifiers, OpenTrain, TrainAction, TrainPage, OpenWeb
         } kind;
         Rect rect;
         size_t choice = 0;   // The choice index for Option, or the feed index for Toggle.
@@ -324,7 +331,9 @@ private:
                        Color color, float line_h, int max_lines);
     // Draws a text setting as a button with its value, and returns its left edge.
     float render_text_field(Canvas &c, float right, float y, const std::string &id, const std::string &shown);
-    void render_switch_row(Canvas &c, float y, size_t index, const Choice &ch, float row_h = 124);
+    // Draws an on/off setting row. With s, a live hint replaces the fixed hint, and the web UI row gets its Open button.
+    void render_switch_row(Canvas &c, float y, size_t index, const Choice &ch, float row_h = 124,
+                           const Status *s = nullptr);
     void render_capture_row(Canvas &c, float y, float row_h, const CaptureRow &row);
     void render_update_pill(Canvas &c, float x, float baseline, const UpdateNotice &u);
     Rect render_button(Canvas &c, float right, float y, const std::string &text, bool primary,

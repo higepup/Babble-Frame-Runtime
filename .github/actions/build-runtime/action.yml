@@ -21,6 +21,12 @@ inputs:
       (the USB Babble tracker is the only mouth; release trims).
     required: false
     default: dev
+  update-repo:
+    description: >-
+      The GitHub repository (owner/name) whose releases the built runtime updates from. A fork's builds update
+      from the fork, so that an update never replaces a fork build with an upstream one.
+    required: false
+    default: ${{ github.repository }}
 
 outputs:
   package-dir:
@@ -90,6 +96,7 @@ runs:
         -DBABBLE_EXECUTORCH_PREFIX=${{ steps.paths.outputs.et-prefix }}
         "-DBABBLE_VERSION=${{ inputs.version }}"
         -DBABBLE_PROFILE=${{ inputs.profile }}
+        "-DBABBLE_UPDATE_REPO=${{ inputs.update-repo }}"
 
     - name: Build runtime, driver shim and driver folder
       shell: bash

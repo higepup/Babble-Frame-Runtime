@@ -1,8 +1,12 @@
 name: Build
 
-# This manual workflow builds the driver folder and can publish it as a GitHub release or to Steam.
+# This workflow builds the driver folder and can publish it as a GitHub release or to Steam. Pushing a version tag
+# ("V1.4-Beta-2", the git-tag format below) builds that tag and publishes it as a GitHub release, a pre-release for
+# Alpha, Beta and RC; run it by hand for the other options.
 
 on:
+  push:
+    tags: ['V*']
   workflow_dispatch:
     inputs:
       publish-release:
@@ -50,6 +54,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     outputs:
       version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
 
     steps:
       - name: Checkout latest
@@ -58,16 +63,28 @@ jobs:
           submodules: true
           lfs: true
 
-      # Use the input version or the VERSION file, in the git-tag format ("V1.0-Alpha-4").
+      # Use the pushed tag, the input version or the VERSION file, in the git-tag format ("V1.0-Alpha-4").
       - name: Resolve the version
         id: version
         env:
-          INPUT: ${{ github.event.inputs.version-number }}
+          INPUT: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.version-number }}
+          PRE_INPUT: ${{ github.event.inputs.publish-pre-release }}
         run: |
           v="${INPUT:-$(head -n1 VERSION)}"
           v="$(echo "$v" | xargs | tr ' ' '-')"
+          if ! [[ "$v" =~ ^V[0-9]+\.[0-9]+-(Alpha|Beta|RC|Release)(-[0-9]+)?$ ]]; then
+            echo "::error::Version \"$v\" is not Vx.x-Stage[-N] (Stage: Alpha, Beta, RC or Release), e.g. V1.4-Beta-2"
+            exit 1
+          fi
+          # A pushed tag is a pre-release unless its stage is Release; a manual run uses its checkbox.
+          if [[ "${{ github.event_name }}" == push ]]; then
+            [[ "${BASH_REMATCH[1]}" == Release ]] && pre=false || pre=true
+          else
+            pre="${PRE_INPUT:-false}"
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "Version: $v"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          echo "Version: $v (pre-release: $pre)"
 
       - name: Check the LFS models were fetched
         run: |
@@ -102,7 +119,7 @@ jobs:
 
   publish-release:
     needs: [build-linuxarm64]
-    if: ${{ github.event.inputs.publish-release == 'true' }}
+    if: ${{ github.event_name == 'push' || github.event.inputs.publish-release == 'true' }}
     defaults:
       run:
         shell: bash
@@ -127,26 +144,31 @@ jobs:
           # tools/get.sh and the runtime updater use this checksum to examine the download.
           sha256sum "babble-frame-runtime.linuxarm64.${VERSION}.tar.xz" > "babble-frame-runtime.linuxarm64.${VERSION}.tar.xz.sha256"
 
+      # The inputs go through the environment, so that their text is never run as part of the script.
       - name: Set dynamic release name
         id: release-name
+        env:
+          VERSION: ${{ needs.build-linuxarm64.outputs.version }}
+          NAME_INFO: ${{ github.event.inputs.release-name-info }}
         run: |
-          if [[ -z "${{ github.event.inputs.release-name-info }}" ]]; then
-            echo "name=${{ needs.build-linuxarm64.outputs.version }}" >> "$GITHUB_OUTPUT"
+          if [[ -z "$NAME_INFO" ]]; then
+            echo "name=$VERSION" >> "$GITHUB_OUTPUT"
           else
-            echo "name=${{ needs.build-linuxarm64.outputs.version }} - ${{ github.event.inputs.release-name-info }}" >> "$GITHUB_OUTPUT"
+            echo "name=$VERSION - $NAME_INFO" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Set release body or generate notes
         id: release-body
+        env:
+          NOTES: ${{ github.event.inputs.release-notes }}
         run: |
-          if [[ -z "${{ github.event.inputs.release-notes }}" ]]; then
+          if [[ -z "$NOTES" ]]; then
             echo "generate_notes=true" >> "$GITHUB_OUTPUT"
             echo "body=" >> "$GITHUB_OUTPUT"
           else
+            delim="EOF_$(openssl rand -hex 8)"
             echo "generate_notes=false" >> "$GITHUB_OUTPUT"
-            echo "body<<EOF" >> "$GITHUB_OUTPUT"
-            echo "${{ github.event.inputs.release-notes }}" >> "$GITHUB_OUTPUT"
-            echo "EOF" >> "$GITHUB_OUTPUT"
+            { echo "body<<$delim"; echo "$NOTES"; echo "$delim"; } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish release
@@ -157,7 +179,7 @@ jobs:
             artifacts/babble-frame-runtime.linuxarm64.${{ needs.build-linuxarm64.outputs.version }}.tar.xz.sha256
           tag_name: ${{ needs.build-linuxarm64.outputs.version }}
           name: ${{ steps.release-name.outputs.name }}
-          prerelease: ${{ github.event.inputs.publish-pre-release }}
+          prerelease: ${{ needs.build-linuxarm64.outputs.prerelease }}
           body: ${{ steps.release-body.outputs.body }}
           generate_release_notes: ${{ steps.release-body.outputs.generate_notes }}
 

@@ -24,6 +24,7 @@
 #include "platform/camera_arbiter_client.h"
 #endif
 #include "platform/eye_server_client.h"
+#include "platform/process.h"
 #include "platform/steamvr_client.h"
 #include "platform/steamvr_settings.h"
 #include "osc_router/osc_router.h"
@@ -322,6 +323,58 @@ std::string module_option_error(const json &opt, const json &value) {
     if (validate == "ipv4" && !valid_pc_address(value.get<std::string>()))
         return "not an IPv4 address";
     return "";
+}
+
+// The tuning web UI as the Babble tab shows it: the address that a browser on the headset opens, and the hint that
+// tells how to reach it from another device.
+struct WebAddress {
+    std::string url, hint;
+};
+
+std::string ipv4_text(uint32_t host_order) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", host_order >> 24, (host_order >> 16) & 255, (host_order >> 8) & 255,
+             host_order & 255);
+    return buf;
+}
+
+// headset_ip is the headset's network address, or "" if it has none.
+WebAddress web_address(const web::WebOptions &opt, int port, const std::string &headset_ip) {
+    const std::string p = std::to_string(port);
+    const std::string token = opt.token.empty() ? "" : "?token=" + opt.token;
+    const bool loopback = opt.bind == "127.0.0.1" || opt.bind == "localhost";
+    const bool any = opt.bind == "0.0.0.0" || opt.bind.empty();
+    WebAddress w;
+    // A browser on the headset reaches every bind address but a specific network one through localhost.
+    w.url = "http://" + (loopback || any ? std::string("localhost") : opt.bind) + ":" + p + "/" + token;
+    if (loopback) {
+        w.hint = "Open here, or from a PC run: babble ui (SSH tunnel to port " + p + ").";
+    } else {
+        const std::string host = any ? (headset_ip.empty() ? std::string("<headset-ip>") : headset_ip) : opt.bind;
+        w.hint = "From the network: http://" + host + ":" + p + "/" +
+                 (opt.token.empty() ? "  (no token set)" : "?token=<token in config.json>");
+    }
+    return w;
+}
+
+// Opens url in Steam's browser, which shows in VR, or else in the desktop's browser. It runs on its own thread
+// because the commands can take a few seconds.
+void open_url_on_headset(const std::string &url) {
+    std::thread([url] {
+        const std::vector<std::vector<std::string>> tries = {{"steam", "steam://openurl/" + url}, {"xdg-open", url}};
+        for (const auto &argv : tries) {
+            if (!Process::find_in_path(argv[0]))
+                continue;
+            std::string out, err;
+            const int rc = Process::run(argv, &out, &err, 15000, 64 * 1024);
+            if (rc == 0) {
+                LOG.info("web: opened the tuning UI with %s", argv[0].c_str());
+                return;
+            }
+            LOG.warn("web: %s could not open the tuning UI (exit %d): %s", argv[0].c_str(), rc, err.c_str());
+        }
+        LOG.error("web: no browser to open the tuning UI (tried steam and xdg-open)");
+    }).detach();
 }
 
 int add_epoll(int ep, int fd) {
@@ -1469,6 +1522,8 @@ int main(int argc, char **argv) {
     updater.start();
     const uint64_t update_check_ns = uint64_t(std::max(1.0, update_cfg.value("check_hours", 6.0)) * 3600e9);
     uint64_t update_check_at = mono_ns() + 60'000'000'000ull;
+    std::string headset_ip;          // The headset's network address for the web UI hint, read every 10 s.
+    uint64_t headset_ip_at = 0;
     std::optional<AppLauncher> capture_app;
     std::string capture_app_entry;   // The entry that capture_app uses.
     capture::Server capture_server(capture_backend);
@@ -1651,6 +1706,9 @@ int main(int argc, char **argv) {
             }
             if (dashboard->take_diagnostics_request())
                 last_diagnostics = write_diagnostics("the Babble tab").string();
+            if (dashboard->take_open_web_request() && web_ui)
+                open_url_on_headset(web_address(web::web_options(cfg.value("web", json::object())), web_ui->port(),
+                                                headset_ip).url);
             if (dashboard->take_restart_request()) {
                 // Exit cleanly so that the driver shim starts the runtime again.
                 if (!shim)
@@ -1736,6 +1794,17 @@ int main(int argc, char **argv) {
                              cam / cfg[ptr].get<double>(), cam);
                     st.choice_hints[ptr.to_string()] = buf;
                 }
+            }
+            if (web_ui) {
+                if (now >= headset_ip_at) {   // The address can change, but reading it each loop is wasteful.
+                    const auto ifs = link::system_interfaces();
+                    headset_ip = ifs.empty() ? "" : ipv4_text(ifs.front().address);
+                    headset_ip_at = now + 10ull * 1000000000ull;
+                }
+                const WebAddress w =
+                    web_address(web::web_options(cfg.value("web", json::object())), web_ui->port(), headset_ip);
+                st.web_url = w.url;
+                st.choice_hints[ui::kWebEnabledId] = w.hint;
             }
             // The Outputs page has a row for each output module, and the front page shows the first one that is on.
             st.pc_address = cfg.value("pc_address", "");
