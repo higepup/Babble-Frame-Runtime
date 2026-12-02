@@ -1,3 +1,201 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Babble Tuning</title></head>
-<body><p>Placeholder. The web UI module replaces this page.</p></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Babble Tuning</title>
+<link rel="stylesheet" href="static/css/style.css">
+<script>
+// Apply the saved theme before the first paint.
+try { const t = localStorage.getItem('babble.theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
+</head>
+<body>
+<header>
+  <div class="brand">Babble Tuning<small id="hdr-version"></small></div>
+  <nav class="tabs" id="tabs">
+    <button data-page="live" class="active">Live</button>
+    <button data-page="remap">Remap</button>
+    <button data-page="osc">OSC</button>
+    <button data-page="debug">Debug</button>
+  </nav>
+  <div class="spacer"></div>
+  <span class="conn" title="Live value stream"><span class="dot" id="conn-dot"></span><span id="conn-text">offline</span></span>
+  <button class="small" id="theme-btn" title="Switch between dark and light">Theme</button>
+</header>
+
+<main>
+<!-- Live -->
+<section class="page active" id="page-live">
+  <div class="panel" id="live-cams-panel">
+    <h2>Cameras <span class="spacer"></span>
+      <label class="check muted">fps <select id="cam-fps"><option>5</option><option>10</option><option selected>15</option><option>30</option></select></label>
+      <label class="check muted"><input type="checkbox" id="cam-pause"> pause</label>
+    </h2>
+    <div class="cams" id="cams"><div class="empty">No camera frames yet.</div></div>
+  </div>
+  <div class="grid2">
+    <div class="panel" id="live-gaze-panel">
+      <h2>Eye gaze <span class="spacer"></span>
+        <span class="legend"><span><i style="background:var(--accent)"></i>left</span><span><i style="background:var(--accent2)"></i>right</span><span>hollow = raw, filled = mapped</span></span></h2>
+      <canvas id="gaze" height="220"></canvas>
+    </div>
+    <div class="panel">
+      <h2>Overview</h2>
+      <div id="live-summary" class="grid3"></div>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Signals <span class="spacer"></span>
+      <span class="legend"><span><i style="background:var(--raw)"></i>raw</span><span><i style="background:var(--mapped)"></i>mapped</span></span>
+      <input type="search" id="live-filter" placeholder="Filter signals" style="width:180px">
+      <label class="check muted"><input type="checkbox" id="live-internal"> internal</label>
+    </h2>
+    <div class="sig-cols">
+      <div><h3>Eye</h3><div id="live-eye"></div></div>
+      <div><h3>Face</h3><div id="live-face"></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- Remap -->
+<section class="page" id="page-remap">
+  <div class="panel">
+    <div class="row">
+      <strong>Profile</strong>
+      <select id="prof-select" title="Saved profiles"></select>
+      <button id="prof-load" title="Load the selected profile">Load</button>
+      <button id="prof-save" class="primary" title="Save the active profile">Save</button>
+      <button id="prof-saveas" title="Save the active profile under a new name">Save as</button>
+      <button id="prof-dup" title="Copy the selected profile under a new name">Duplicate</button>
+      <button id="prof-new" title="Start an empty profile">New</button>
+      <button id="prof-del" class="danger" title="Delete the selected profile">Delete</button>
+      <span id="prof-state" class="badge"></span>
+      <label class="check" title="Save the profile a moment after each change"><input type="checkbox" id="prof-autosave" checked> autosave</label>
+      <span class="spacer"></span>
+      <button id="prof-export" title="Download the active profile as JSON">Export</button>
+      <button id="prof-import" title="Load a profile JSON file into the active profile">Import</button>
+      <input type="file" id="prof-file" accept=".json,application/json" class="hidden">
+      <label class="check" title="Pass every value through unchanged"><span class="switch"><input type="checkbox" id="remap-bypass"><span></span></span> bypass</label>
+    </div>
+    <div class="row" id="calib-row" style="margin-top:8px">
+      <strong>Calibration</strong>
+      <select id="calib-scope"><option value="sel">selected signal</option><option value="mapped">all mapped signals</option><option value="all">all signals</option></select>
+      <button id="calib-begin">Begin</button>
+      <button id="calib-apply" class="primary" disabled>Apply</button>
+      <button id="calib-cancel" disabled>Cancel</button>
+      <span id="calib-state" class="muted"></span>
+    </div>
+    <div id="calib-results" class="tablewrap hidden" style="margin-top:8px;max-height:200px"></div>
+  </div>
+  <div class="remap-layout">
+    <div class="panel">
+      <div class="row nowrap" style="margin-bottom:6px">
+        <input type="search" id="remap-filter" placeholder="Filter" class="grow">
+        <select id="remap-group"><option value="all">All</option><option value="eye">Eye</option><option value="face">Face</option><option value="mapped">Mapped</option></select>
+      </div>
+      <div class="legend" style="margin-bottom:6px"><span><span class="mapdot on" style="display:inline-block"></span> has map</span><span><span class="mapdot hid" style="display:inline-block"></span> hidden</span></div>
+      <div class="siglist" id="remap-list"></div>
+    </div>
+    <div class="panel" id="remap-editor">
+      <div class="empty">Select a signal on the left.</div>
+    </div>
+  </div>
+</section>
+
+<!-- OSC -->
+<section class="page" id="page-osc">
+  <div class="panel" id="osc-routes-panel">
+    <h2>Routes <span class="spacer"></span>
+      <span id="routes-dirty" class="badge warn hidden">unapplied changes</span>
+      <button id="routes-add">Add route</button>
+      <button id="routes-revert">Revert</button>
+      <button id="routes-apply" class="primary">Apply</button>
+    </h2>
+    <p class="muted" style="margin:0 0 8px">Each route sends one group of signals (face, eye or all) to one host:port with one layout. Use separate routes for separate face and eye ports.</p>
+    <div id="routes"></div>
+  </div>
+  <div class="panel" id="osc-monitor-panel">
+    <h2>Monitor <span class="spacer"></span>
+      <input type="search" id="mon-filter" placeholder="Filter address / sender" style="width:200px">
+      <label class="check"><input type="checkbox" id="mon-pause"> pause</label>
+      <button id="mon-clear">Clear</button>
+    </h2>
+    <div class="row" style="margin-bottom:8px">
+      <span class="muted">Listen for incoming OSC on UDP port</span>
+      <input type="number" id="mon-port" value="9001" min="1" max="65535">
+      <button id="mon-listen">Listen</button>
+      <span id="mon-ports" class="row"></span>
+      <span class="muted">(9001 = what VRChat sends back: the avatar's parameters)</span>
+    </div>
+    <div class="subtabs" id="mon-tabs">
+      <button data-t="sent" class="on">Sent</button>
+      <button data-t="received">Received</button>
+      <button data-t="log">Message log</button>
+    </div>
+    <div class="tablewrap" id="mon-table"></div>
+    <p class="muted" style="margin:6px 0 0" id="mon-note">Green rows: addresses that were sent and also seen incoming (the receiver echoes or uses them).</p>
+  </div>
+  <div class="panel">
+    <h2>Test send</h2>
+    <div class="row">
+      <input id="test-host" value="127.0.0.1" style="width:120px" title="Host">
+      <input id="test-port" type="number" value="9000" min="1" max="65535" title="Port">
+      <input id="test-addr" list="test-addrs" placeholder="/avatar/parameters/..." class="grow" style="min-width:220px" title="Address">
+      <datalist id="test-addrs"></datalist>
+      <select id="test-type"><option>float</option><option>int</option><option>bool</option></select>
+      <input id="test-value" type="number" value="1" step="0.1" title="Value">
+      <button id="test-send" class="primary">Send</button>
+      <span id="test-result" class="muted"></span>
+    </div>
+  </div>
+</section>
+
+<!-- Debug -->
+<section class="page" id="page-debug">
+  <div class="panel">
+    <h2>Signal graph <span class="spacer"></span>
+      <label class="check"><input type="checkbox" id="dbg-raw" checked> raw</label>
+      <label class="check"><input type="checkbox" id="dbg-mapped" checked> mapped</label>
+      <select id="dbg-window"><option value="5">5 s</option><option value="10" selected>10 s</option><option value="30">30 s</option></select>
+      <label class="check"><input type="checkbox" id="dbg-pause"> pause</label>
+    </h2>
+    <div class="row" style="margin-bottom:6px">
+      <input id="dbg-add" placeholder="Add signal..." style="width:200px" autocomplete="off">
+      <div id="dbg-chips" class="row"></div>
+    </div>
+    <canvas id="dbg-graph" height="300"></canvas>
+    <p class="muted" style="margin:4px 0 0">Solid = mapped, dashed = raw.</p>
+  </div>
+  <div class="grid2">
+    <div class="panel" id="dbg-settings-panel">
+      <h2>Live settings <span class="spacer"></span><button id="dbg-settings-reload" class="small">Reload</button></h2>
+      <div id="dbg-settings"></div>
+    </div>
+    <div class="panel" id="dbg-stats-panel">
+      <h2>Stats <span class="spacer"></span><label class="check muted"><input type="checkbox" id="dbg-stats-auto" checked> auto</label></h2>
+      <pre class="box" id="dbg-stats"></pre>
+      <h3>Runtime</h3>
+      <pre class="box" id="dbg-info"></pre>
+    </div>
+  </div>
+  <div class="panel" id="dbg-logs-panel">
+    <h2>Log <span class="spacer"></span>
+      <input type="search" id="dbg-log-filter" placeholder="Filter" style="width:180px">
+      <label class="check muted"><input type="checkbox" id="dbg-log-auto" checked> follow</label>
+    </h2>
+    <pre class="box" id="dbg-logs" style="max-height:420px"></pre>
+  </div>
+</section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script src="static/js/core.js"></script>
+<script src="static/js/form.js"></script>
+<script src="static/js/live.js"></script>
+<script src="static/js/remap.js"></script>
+<script src="static/js/osc.js"></script>
+<script src="static/js/debug.js"></script>
+<script src="static/js/main.js"></script>
+</body>
+</html>
