@@ -94,6 +94,9 @@ struct Route {
     double keepalive_s = 1.0;      // Send every value again at this interval even if unchanged (0 = off).
     bool operator==(const Route &) const = default;
 };
+// Describes every Route field for the UI, in the same format as remap::param_schema().
+nlohmann::json route_schema();
+
 nlohmann::json to_json(const Route &r);
 std::optional<Route> route_from_json(const nlohmann::json &j, std::string *error = nullptr);
 // The default routes: one disabled route per built-in layout with a separate face and eye example.

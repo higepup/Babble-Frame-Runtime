@@ -95,6 +95,12 @@ struct ParamMap {
 ParamMap default_for(const std::string &target);
 bool is_signed_signal(const std::string &name);
 
+// Describes every ParamMap field for the UI, which builds its editor from this list, so a new field only needs a
+// schema entry. Each entry: {"key", "label", "hint", "group", "kind": "number"|"bool"|"choice"|"signal"|"points"|
+// "one_euro", "min", "max", "step", "signed_min" (min for signed signals), "options": [...], "labels": [...],
+// "show_if": {"key": value}}. Groups in display order: "Source", "Input", "Shape", "Output", "Smoothing".
+nlohmann::json param_schema();
+
 nlohmann::json to_json(const ParamMap &p);
 // Missing keys keep the defaults of default_for(target). Returns nullopt and sets *error for a bad value.
 std::optional<ParamMap> param_from_json(const nlohmann::json &j, std::string *error = nullptr);
