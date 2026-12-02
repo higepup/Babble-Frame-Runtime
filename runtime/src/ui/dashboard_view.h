@@ -169,7 +169,7 @@ struct TrainView {
     std::string step_label, instruction;
     float phase_left_s = 0;
     float label = 0;               // 0..1, the expression strength to follow now.
-    size_t queue_pos = 0, queue_len = 0;
+    size_t queue_pos = 0, queue_len = 0;   // queue_pos is 0 for the first step of the queue.
     bool frames_ok = true;
     std::vector<TrainStep> steps;
     bool correction_ready = false, correction_active = false;
@@ -235,7 +235,7 @@ public:
     static constexpr int kWidth = 1200, kHeight = 750, kThumb = 128;
     enum class Page {
         Home, Settings, Cameras, Diagnostics, Outputs, Eye, EyeSources, EyeModifiers, Mouth, CameraOptions,
-        CameraResolution
+        CameraResolution, Train
     };
 
     bool load_fonts(const std::filesystem::path &dir);   // Loads NotoSans-Regular.ttf and NotoSans-Medium.ttf.
@@ -266,7 +266,7 @@ public:
         std::optional<std::string> edit_text;   // The id of the text setting to type in with the keyboard.
         // A Train page action: "record_all", "record_missing", "record:<step id>", "stop", "forget:<step id>",
         // "train_correction", "use_correction", "remove_correction", "train_model", "cancel_model", "use_model",
-        // "new_session".
+        // "new_session". The Redo group button records several steps in order, as "record:<id1>,<id2>,...".
         std::optional<std::string> train;
     };
     // Finds the element at p in the last render.
@@ -291,12 +291,12 @@ private:
             Cog, Back, Option, Toggle, Visualizer, Restart, MouthSource, OpenCameras, Camera, Refresh,
             OpenDiagnostics, Verbose, WriteDiagnostics, CapturePrimary, CaptureRemove, Update, OpenOutputs,
             OutputSetting, EditText, OpenEye, OpenMouth, OpenCameraOptions, OpenResolution, OpenEyeSources,
-            OpenEyeModifiers
+            OpenEyeModifiers, OpenTrain, TrainAction, TrainPage
         } kind;
         Rect rect;
         size_t choice = 0;   // The choice index for Option, or the feed index for Toggle.
         double value = 0;    // The value for Option, or 1 to turn on for Toggle.
-        std::string text{};  // The value for MouthSource, the camera id for Camera, or the setting id.
+        std::string text{};  // The value for MouthSource, the camera id for Camera, the setting id, or the Train action.
         std::string json{};  // The new value as JSON text for OutputSetting.
     };
     void render_home(Canvas &c, const Status &s);
@@ -311,6 +311,17 @@ private:
     void render_camera_resolution(Canvas &c, const Status &s);
     void render_diagnostics(Canvas &c, const std::vector<Choice> &choices, const Status &s);
     void render_outputs(Canvas &c, const Status &s);
+    void render_train(Canvas &c, const Status &s);
+    void render_train_recording(Canvas &c, const TrainView &t);
+    void render_train_steps(Canvas &c, const TrainView &t, float x, float w);
+    void render_train_panel(Canvas &c, const TrainView &t, float x, float w);
+    void train_hit(const Rect &r, std::string action);
+    // Draws a button that is smaller than render_button, for the rows of a list, and returns its rect.
+    Rect render_small_button(Canvas &c, float right, float y, const std::string &text, bool primary,
+                             float min_w = 0);
+    // Draws text in lines that fit in max_w, and returns the baseline of the last line.
+    float draw_wrapped(Canvas &c, const Font &f, float x, float y, float max_w, const std::string &text, float px,
+                       Color color, float line_h, int max_lines);
     // Draws a text setting as a button with its value, and returns its left edge.
     float render_text_field(Canvas &c, float right, float y, const std::string &id, const std::string &shown);
     void render_switch_row(Canvas &c, float y, size_t index, const Choice &ch, float row_h = 124);
@@ -346,6 +357,7 @@ private:
 
     Page page_ = Page::Home;
     std::string options_camera_;   // The id of the camera on the camera options pages.
+    size_t train_page_ = 0;        // The page of the step list on the Train page.
     uint64_t restart_armed_until_ns_ = 0;   // The end of the confirmation time for the restart button.
     uint64_t update_armed_until_ns_ = 0;    // The end of the confirmation time for the update pill.
     Font regular_, medium_;

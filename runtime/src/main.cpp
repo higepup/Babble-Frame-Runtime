@@ -1752,7 +1752,7 @@ int main(int argc, char **argv) {
                 // Whole tenths, so the page redraws at most 10 times per second.
                 tv.phase_left_s = std::round(ts.phase_left_s * 10) / 10;
                 tv.label = std::round(ts.label * 20) / 20;
-                tv.queue_pos = ts.queue_pos;
+                tv.queue_pos = ts.queue_pos ? ts.queue_pos - 1 : 0;   // The page counts from 0, the trainer from 1.
                 tv.queue_len = ts.queue_len;
                 tv.frames_ok = ts.frames_ok;
                 for (const auto &s : ts.steps)

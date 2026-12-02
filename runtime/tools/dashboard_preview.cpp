@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <tuple>
 
 using namespace babble;
 using namespace babble::ui;
@@ -309,6 +310,74 @@ int main(int argc, char **argv) {
     frame_only.outputs[1].options[0].value = "\"frame\"";
     view.render(c, frame_only, choices, std::nullopt);
     save(c, "outputs_frame");
+
+    // Show the Train page with a part of the routine recorded, and then while a step records.
+    {
+        Status tr = tracking;
+        TrainView &t = tr.train;
+        t.available = true;
+        const std::vector<std::tuple<const char *, const char *, const char *>> steps = {
+            {"neutral", "Neutral face", "Neutral"}, {"jaw_open", "Jaw open", "Jaw"},
+            {"jaw_left", "Jaw left", "Jaw"},        {"jaw_right", "Jaw right", "Jaw"},
+            {"jaw_forward", "Jaw forward", "Jaw"},  {"smile", "Smile", "Mouth"},
+            {"frown", "Frown", "Mouth"},            {"mouth_left", "Mouth left", "Mouth"},
+            {"pucker", "Pucker", "Mouth"},          {"funnel", "Funnel", "Mouth"},
+            {"tongue_out", "Tongue out", "Tongue"}, {"tongue_left", "Tongue left", "Tongue"},
+            {"tongue_right", "Tongue right", "Tongue"}, {"tongue_up", "Tongue up", "Tongue"},
+            {"sneer", "Nose sneer", "Nose"}};
+        for (const auto &[id, label, group] : steps)
+            t.steps.push_back({id, label, group, false, 0, 0});
+        const float qualities[] = {0.92f, 0.81f, 0.55f, 0.62f, 0.3f, 0.88f, 0.74f};
+        for (size_t i = 0; i < 7; i++) {
+            t.steps[i].recorded = true;
+            t.steps[i].samples = uint32_t(380 + 17 * i);
+            t.steps[i].quality = qualities[i];
+        }
+        t.correction_ready = true;
+        t.correction_active = true;
+        t.correction_error = 0.043f;
+        t.cnn_available = true;
+        t.message = "Correction trained on 2812 samples from 7 steps.";
+        view.set_page(DashboardView::Page::Home);
+        view.render(c, tr, choices, std::nullopt);
+        save(c, "home_train");
+        view.set_page(DashboardView::Page::Train);
+        view.render(c, tr, choices, Point{600, 260});
+        save(c, "train");
+        view.click({640, 674});   // The next page of steps.
+        t.cnn_running = true;
+        t.cnn_progress = 0.35f;
+        t.cnn_text = "Epoch 7 of 20, loss 0.0124";
+        view.render(c, tr, choices, std::nullopt);
+        save(c, "train_page2_running");
+        t.cnn_running = false;
+        t.cnn_available = false;
+        t.cnn_unavailable = "Python with PyTorch was not found on this headset.";
+        view.click({440, 674});   // The previous page.
+        view.render(c, tr, choices, std::nullopt);
+        save(c, "train_no_torch");
+        t.phase = "ramp";
+        t.step_label = "Tongue out";
+        t.instruction = "Stick your tongue straight out";
+        t.phase_left_s = 0.8f;
+        t.label = 0.6f;
+        t.queue_pos = 2;
+        t.queue_len = 12;
+        view.render(c, tr, choices, std::nullopt);
+        save(c, "train_recording_ramp");
+        t.phase = "prep";
+        t.label = 0;
+        t.phase_left_s = 2.2f;
+        t.frames_ok = false;
+        view.render(c, tr, choices, std::nullopt);
+        save(c, "train_recording_prep");
+        t.phase = "hold";
+        t.label = 1;
+        t.frames_ok = true;
+        view.render(c, tr, choices, Point{1010, 670});
+        save(c, "train_recording_hold");
+        view.set_page(DashboardView::Page::Home);
+    }
 
     // Measure the render cost for each redraw on the dashboard thread.
     {
