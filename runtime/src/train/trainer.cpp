@@ -819,14 +819,18 @@ std::optional<json> Trainer::train_correction(std::string *error) {
     }
     if (dir.empty())
         return fail("no session");
-    // The shapes that the routine covers are the outputs; every shape is an input.
+    // The outputs are the shapes of the recorded steps only: a shape without a recorded step has label 0 in every
+    // frame, and correcting it would switch it off. Every shape is an input.
     std::vector<size_t> outs;
     for (size_t i = 0; i < kShapeCount; i++)
         for (const auto &s : routine_.steps)
-            if (s.targets.count(face::kShapes[i]) && s.targets.at(face::kShapes[i]) != 0) {
+            if (s.targets.count(face::kShapes[i]) && s.targets.at(face::kShapes[i]) != 0 &&
+                fs::exists(dir / ("step_" + s.id + ".bin"))) {
                 outs.push_back(i);
                 break;
             }
+    if (outs.empty())
+        return fail("record at least one expression step (not only Neutral)");
     const size_t D = kShapeCount + 1, K = outs.size();
     std::vector<double> xtx(D * D, 0.0), xty(D * K, 0.0);
     size_t n = 0, steps_used = 0;

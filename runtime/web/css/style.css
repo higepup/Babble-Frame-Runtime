@@ -257,3 +257,21 @@ pre.box { background: var(--input); border: 1px solid var(--line); border-radius
 .ecal-steps li.failed { color: var(--bad); }
 .ecal-steps li .t { font-variant-numeric: tabular-nums; margin-left: 6px; }
 td.skip { color: var(--warn); }
+
+/* Personal face training */
+.train-card { text-align: center; padding: 10px 6px; }
+.train-phase { font-size: 15px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.train-instr { font-size: 30px; font-weight: 600; margin: 8px 0; line-height: 1.25; text-wrap: balance; }
+.train-meta { display: flex; gap: 18px; justify-content: center; color: var(--muted); }
+.train-bar { height: 18px; border-radius: 9px; background: var(--line); overflow: hidden; margin-top: 12px; }
+.train-bar.small { height: 8px; }
+.train-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .1s linear; }
+.train-warn { color: var(--bad); margin-top: 8px; }
+.train-steps { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; }
+.train-group h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; }
+.train-step { display: grid; grid-template-columns: 18px 1fr auto auto auto; gap: 6px; align-items: center; padding: 2px 0; }
+.train-step .ok { color: var(--good); }
+.train-step .q { font-variant-numeric: tabular-nums; font-size: 12px; padding: 1px 6px; border-radius: 8px; }
+.q.good { background: color-mix(in srgb, var(--good) 25%, transparent); }
+.q.ok { background: color-mix(in srgb, var(--warn) 25%, transparent); }
+.q.poor { background: color-mix(in srgb, var(--bad) 25%, transparent); }
