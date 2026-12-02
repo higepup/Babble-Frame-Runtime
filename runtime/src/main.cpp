@@ -28,6 +28,7 @@
 #include "platform/steamvr_settings.h"
 #include "osc_router/osc_router.h"
 #include "remap/remap.h"
+#include "train/trainer.h"
 #include "web/web_ui.h"
 #include "sink/babble_osc_sink.h"
 #include "sink/link_sink.h"
@@ -48,6 +49,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <map>
 #include <set>
 #include <memory>
@@ -457,6 +459,27 @@ int main(int argc, char **argv) {
     const json wcfg = cfg.value("web", json::object());
     auto preview = std::make_unique<web::PreviewTap>(wcfg.value("preview", json::object()));
     frame_taps.push_back(preview.get());
+    // Personal face training: records the face camera while it prompts the user (see train/trainer.h).
+    std::unique_ptr<train::Trainer> trainer;
+    if (const json tcfg = cfg.value("training", json::object());
+        tcfg.value("enabled", true) && section(cfg, "pipelines").contains("face")) {
+        train::TrainerDeps td;
+        td.raw = &raw_state;
+        td.face_source = section(cfg, "pipelines")["face"].value("from", "face");
+        td.data_dir = paths::data_dir();
+        td.script = paths::resource_dir() / "train" / "train_face.py";
+        std::string py = tcfg.value("python", "~/edge-inference/.venv/bin/python");
+        if (py.rfind("~/", 0) == 0 && getenv("HOME"))
+            py = std::string(getenv("HOME")) + py.substr(1);
+        td.python = py;
+        td.models_dir = paths::config_dir() / "models";
+        td.speak = tcfg.value("speak", true);
+        trainer = std::make_unique<train::Trainer>(std::move(td));
+        std::string err;
+        if (!trainer->open_session("", &err))
+            LOG.warn("training: %s", err.c_str());
+        frame_taps.push_back(trainer.get());
+    }
 
     // Use one XNNPACK thread because its threadpool ignores thread pinning and each model has its own pinned thread.
     ExecuTorchRunner::set_threads(1);
@@ -907,10 +930,97 @@ int main(int argc, char **argv) {
     struct WebShared {
         std::mutex mutex;
         std::vector<std::pair<std::string, json>> pending;
+        std::vector<std::string> train_actions;   // Training actions from the web UI, for the main loop.
         json settings = json::array();
         json status = json::object();
+        json routine = nullptr;                   // The training routine of the open session.
     };
     auto web_shared = std::make_shared<WebShared>();
+
+    // Training actions from the Train page (dashboard) and the web UI, run on the main loop. Returns "" or an error.
+    auto train_action = [&](const std::string &action, Origin origin) -> std::string {
+        if (!trainer)
+            return "training is not available (no face pipeline)";
+        std::string err;
+        const auto split = [](const std::string &s) {
+            std::vector<std::string> out;
+            size_t a = 0;
+            while (a <= s.size()) {
+                const size_t b = s.find(',', a);
+                const std::string part = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+                if (!part.empty())
+                    out.push_back(part);
+                if (b == std::string::npos)
+                    break;
+                a = b + 1;
+            }
+            return out;
+        };
+        const auto set_correction = [&](std::optional<remap::FaceCorrection> c) {
+            remap::Profile p = remap_stage.profile();
+            if (c)
+                p.correction = std::move(*c);
+            else
+                p.correction.enabled = false;
+            remap_stage.set_profile(std::move(p));   // web_tick saves the profile a moment later.
+        };
+        bool ok = true;
+        if (action == "record_all") {
+            ok = trainer->record_all(&err);
+        } else if (action == "record_missing") {
+            ok = trainer->record_missing(&err);
+        } else if (action.rfind("record:", 0) == 0) {
+            ok = trainer->record(split(action.substr(7)), &err);
+        } else if (action == "stop") {
+            trainer->stop_recording();
+        } else if (action.rfind("forget:", 0) == 0) {
+            for (const auto &id : split(action.substr(7)))
+                trainer->forget(id);
+        } else if (action == "new_session") {
+            ok = trainer->new_session(&err);
+        } else if (action.rfind("open_session:", 0) == 0) {
+            ok = trainer->open_session(action.substr(13), &err);
+        } else if (action == "train_correction" || action == "train_and_use_correction") {
+            auto c = trainer->train_correction(&err);
+            ok = c.has_value();
+            if (ok && action == "train_and_use_correction")
+                set_correction(remap::face_correction_from_json(*c));
+        } else if (action == "use_correction") {
+            const json j = [&] {
+                std::ifstream f(paths::data_dir() / "training" / trainer->status().session / "correction.json");
+                return f ? json::parse(f, nullptr, false) : json();
+            }();
+            auto c = j.is_object() ? remap::face_correction_from_json(j, &err) : std::nullopt;
+            ok = c.has_value();
+            if (ok)
+                set_correction(std::move(c));
+            else if (err.empty())
+                err = "train the correction first";
+        } else if (action == "remove_correction") {
+            set_correction(std::nullopt);
+        } else if (action == "train_model") {
+            ok = trainer->train_cnn(0, &err);
+        } else if (action == "cancel_model") {
+            trainer->cancel_cnn();
+        } else if (action == "use_model") {
+            auto name = trainer->install_cnn(&err);
+            ok = name.has_value();
+            if (ok) {
+                // The correction was trained on the other model's outputs, so it does not fit the new one.
+                set_correction(std::nullopt);
+                apply_setting("/pipelines/face/custom_model", *name, origin);
+                apply_setting("/pipelines/face/model_source", "custom", origin);
+            }
+        } else if (action == "use_builtin_model") {
+            apply_setting("/pipelines/face/model_source", "builtin", origin);
+        } else {
+            ok = false;
+            err = "unknown training action " + action;
+        }
+        if (!ok)
+            LOG.warn("training: %s: %s", action.c_str(), err.c_str());
+        return ok ? std::string() : (err.empty() ? "failed" : err);
+    };
     auto refresh_web_settings = [&] {
         json list = json::array();
         for (const json &row : section(cfg, "dashboard").value("settings", json::array())) {
@@ -953,6 +1063,8 @@ int main(int argc, char **argv) {
         st["remap_updates"] = remap_stage.updates();
         std::lock_guard lock(web_shared->mutex);
         web_shared->status = std::move(st);
+        if (trainer)
+            web_shared->routine = train::to_json(trainer->routine());
     };
     oscr::RouterSink *router = nullptr;
     for (auto &k : sinks)
@@ -1000,6 +1112,21 @@ int main(int argc, char **argv) {
         };
         d.recent_logs = [](size_t n) { return log::recent(n); };
         d.models_dir = paths::config_dir() / "models";   // Where the face pipeline looks for custom models.
+        if (trainer) {
+            d.train_status = [web_shared, tr = trainer.get()] {
+                json j = train::to_json(tr->status());
+                std::lock_guard lock(web_shared->mutex);
+                j["routine"] = web_shared->routine;
+                return j;
+            };
+            d.train_action = [web_shared](const std::string &action) {
+                std::lock_guard lock(web_shared->mutex);
+                if (web_shared->train_actions.size() > 32)
+                    return std::string("too many queued actions");
+                web_shared->train_actions.push_back(action);
+                return std::string();
+            };
+        }
         d.runtime_status = [web_shared] {
             std::lock_guard lock(web_shared->mutex);
             return web_shared->status;
@@ -1025,12 +1152,21 @@ int main(int argc, char **argv) {
     uint64_t routes_changed_ns = 0, profile_changed_ns = 0;
     auto web_tick = [&] {
         std::vector<std::pair<std::string, json>> pending;
+        std::vector<std::string> actions;
         {
             std::lock_guard lock(web_shared->mutex);
             pending.swap(web_shared->pending);
+            actions.swap(web_shared->train_actions);
         }
         for (auto &[id, value] : pending)
             apply_setting(id, value, Origin::Web);
+        for (const auto &a : actions)
+            train_action(a, Origin::Web);
+        if (trainer) {
+            trainer->tick(mono_ns());
+            const auto &c = remap_stage.profile().correction;
+            trainer->set_correction_active(c.enabled && c.session == trainer->status().session);
+        }
         if (web_ui) {
             refresh_web_settings();
             refresh_web_status();
@@ -1604,6 +1740,34 @@ int main(int argc, char **argv) {
             // The Outputs page has a row for each output module, and the front page shows the first one that is on.
             st.pc_address = cfg.value("pc_address", "");
             st.output_error = output_error;
+            if (trainer) {
+                for (const auto &a : dashboard->take_train_requests())
+                    train_action(a, Origin::Dashboard);
+                const train::Status ts = trainer->status();
+                ui::TrainView &tv = st.train;
+                tv.available = ts.available;
+                tv.phase = train::to_string(ts.phase);
+                tv.step_label = ts.step_label;
+                tv.instruction = ts.instruction;
+                // Whole tenths, so the page redraws at most 10 times per second.
+                tv.phase_left_s = std::round(ts.phase_left_s * 10) / 10;
+                tv.label = std::round(ts.label * 20) / 20;
+                tv.queue_pos = ts.queue_pos;
+                tv.queue_len = ts.queue_len;
+                tv.frames_ok = ts.frames_ok;
+                for (const auto &s : ts.steps)
+                    tv.steps.push_back({s.id, s.label, s.group, s.recorded, s.samples, s.quality});
+                tv.correction_ready = ts.correction_ready;
+                tv.correction_active = ts.correction_active;
+                tv.correction_error = ts.correction_error;
+                tv.cnn_available = ts.cnn_available;
+                tv.cnn_running = ts.cnn_running;
+                tv.cnn_unavailable = ts.cnn_unavailable;
+                tv.cnn_text = ts.cnn_text;
+                tv.cnn_model = ts.cnn_model;
+                tv.cnn_progress = ts.cnn_progress;
+                tv.message = ts.message;
+            }
             int outputs_on = 0;
             std::vector<const SinkEntry *> modules;
             for (const auto &k : sinks)

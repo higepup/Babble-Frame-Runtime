@@ -36,6 +36,10 @@
 //   POST /api/settings             {"id": "/pipelines/eye/combine_widen", "value": ...} -> applies a live setting
 //   GET  /api/models               the custom face models in models_dir, ONNX Runtime availability and the face
 //                                  pipeline's model status (select one with /api/settings: /pipelines/face/...)
+//   GET  /api/train                personal face training status (steps, recording phase, training progress, routine)
+//   POST /api/train                {"action": "record_all" | "record:<id>,<id>" | "forget:<id>" | "stop" | "train_correction" |
+//                                  "train_and_use_correction" | "use_correction" | "remove_correction" | "train_model" |
+//                                  "cancel_model" | "use_model" | "use_builtin_model" | "new_session" | ...}
 //
 // Errors are JSON {"error": "..."}: 404 for an unknown endpoint, 503 when the runtime did not give the dependency
 // (the UI then hides the feature), 400 for a bad body, 401 for a missing or wrong token. Static files need no token.
@@ -122,6 +126,10 @@ struct WebDeps {
     std::function<std::vector<std::string>(size_t n)> recent_logs;
     std::function<nlohmann::json()> runtime_status;   // Extra fields for /api/info (sources, pipelines, rates).
     std::filesystem::path models_dir;   // Custom face models for /api/models ("" = no model list).
+    // Personal face training (train::Trainer): its status JSON (with "routine"), and an action as on the dashboard's
+    // Train page, which the runtime queues for its main loop. Unset = no training.
+    std::function<nlohmann::json()> train_status;
+    std::function<std::string(const std::string &action)> train_action;
 };
 
 struct WebOptions {

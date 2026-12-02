@@ -721,12 +721,48 @@ json eye_link_schema() {
     return s;
 }
 
+json to_json(const FaceCorrection &c) {
+    return {{"enabled", c.enabled}, {"session", c.session}, {"inputs", c.inputs},   {"outputs", c.outputs},
+            {"weights", c.weights}, {"mix", c.mix},         {"out_min", c.out_min}, {"out_max", c.out_max}};
+}
+
+std::optional<FaceCorrection> face_correction_from_json(const json &j, std::string *error) {
+    if (!j.is_object()) {
+        fail(error, "correction: expected an object");
+        return std::nullopt;
+    }
+    FaceCorrection c;
+    try {
+        c.enabled = j.value("enabled", false);
+        c.session = j.value("session", "");
+        c.inputs = j.value("inputs", std::vector<std::string>{});
+        c.outputs = j.value("outputs", std::vector<std::string>{});
+        c.weights = j.value("weights", std::vector<float>{});
+        c.mix = j.value("mix", 1.0f);
+        c.out_min = j.value("out_min", 0.0f);
+        c.out_max = j.value("out_max", 1.0f);
+    } catch (const json::exception &e) {
+        fail(error, std::string("correction: ") + e.what());
+        return std::nullopt;
+    }
+    if (c.weights.size() != c.outputs.size() * (c.inputs.size() + 1)) {
+        fail(error, "correction: weights must have outputs x (inputs + 1) values");
+        return std::nullopt;
+    }
+    if (!std::all_of(c.weights.begin(), c.weights.end(), [](float w) { return std::isfinite(w); }) ||
+        !std::isfinite(c.mix) || c.mix < 0 || c.mix > 1 || !std::isfinite(c.out_min) || !std::isfinite(c.out_max)) {
+        fail(error, "correction: numbers must be finite, mix in 0..1");
+        return std::nullopt;
+    }
+    return c;
+}
+
 json to_json(const Profile &p) {
     json params = json::array();
     for (const auto &m : p.params)
         params.push_back(to_json(m));
     return {{"name", p.name},     {"bypass", p.bypass},           {"params", params},
-            {"hidden", p.hidden}, {"eye_link", to_json(p.eye_link)}};
+            {"hidden", p.hidden}, {"eye_link", to_json(p.eye_link)}, {"correction", to_json(p.correction)}};
 }
 
 std::optional<Profile> profile_from_json(const json &j, std::string *error) {
@@ -791,6 +827,12 @@ std::optional<Profile> profile_from_json(const json &j, std::string *error) {
         if (!l)
             return std::nullopt;
         p.eye_link = *l;
+    }
+    if (const json *v = r.find("correction")) {
+        auto c = face_correction_from_json(*v, error);
+        if (!c)
+            return std::nullopt;
+        p.correction = std::move(*c);
     }
     return p;
 }

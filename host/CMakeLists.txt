@@ -42,6 +42,9 @@ add_library(babble_host_core STATIC
     ${RT}/src/model/postprocess/one_euro.cpp
     ${RT}/src/model/model_spec.cpp
     ${RT}/src/model/onnx_runner.cpp
+    ${RT}/src/model/image_ops.cpp
+    ${RT}/src/platform/process.cpp
+    ${RT}/src/train/trainer.cpp
 )
 # ONNX Runtime headers (the folder next to the repository, as on the device); the x86 library is optional, and the
 # ONNX tests skip without it.
@@ -70,7 +73,8 @@ target_link_libraries(babble_sim PRIVATE babble_host_core)
 
 enable_testing()
 file(GLOB host_tests CONFIGURE_DEPENDS ${RT}/tests/test_remap*.cpp ${RT}/tests/test_osc_router*.cpp
-     ${RT}/tests/test_web*.cpp ${RT}/tests/test_model_spec.cpp ${RT}/tests/test_onnx_runner.cpp)
+     ${RT}/tests/test_web*.cpp ${RT}/tests/test_model_spec.cpp ${RT}/tests/test_onnx_runner.cpp
+     ${RT}/tests/test_trainer.cpp)
 add_executable(babble_host_tests ${RT}/tests/main.cpp ${host_tests} ${RT}/tests/test_mailbox.cpp
                ${RT}/tests/test_rate_limiter.cpp)
 target_include_directories(babble_host_tests PRIVATE SYSTEM ${THIRD_PARTY}/doctest)
