@@ -9,7 +9,8 @@
 //   "vrcft_v2_binary"  the same parameters as binary-encoded bools (Name1, Name2, Name4, ..., NameNegative); the eye
 //                 gaze stays float
 //   "etvr"        EyeTrackVR / legacy eye parameters (/avatar/parameters/LeftEyeX, ...)
-//   "resonite"    plain addresses for Resonite OSC receivers or other apps (/babble/face/<name>, /babble/eye/<name>)
+//   "resonite"    plain addresses for in-world OSC receivers or other apps (/babble/face/<name>, /babble/eye/<name>);
+//                 the id is kept for saved routes. Resonite's own Babble driver reads the Babble OSC output instead.
 //   "passthrough" every signal of the group as <prefix>/<signal name>
 //   "custom"      the route's own mapping list
 // Every message that any OSC output sends goes through the Monitor, so the debug view shows what is sent where.

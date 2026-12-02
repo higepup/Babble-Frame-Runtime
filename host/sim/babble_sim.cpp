@@ -306,14 +306,14 @@ int main(int argc, char **argv) {
     }
     stage.start();
 
-    // OSC routes: VRChat face and eye on 9000, a disabled Resonite route, and an echo route to the monitor port so the
+    // OSC routes: VRChat face and eye on 9000, a disabled plain OSC route, and an echo route to the monitor port so the
     // OSC page shows addresses that are both sent and received.
     json routes = json::array();
     routes.push_back({{"id", "vrchat_face"}, {"label", "VRChat face"}, {"host", osc_host}, {"port", 9000},
                       {"group", "face"}, {"layout", "vrcft_v2"}});
     routes.push_back({{"id", "vrchat_eye"}, {"label", "VRChat eye"}, {"host", osc_host}, {"port", 9000},
                       {"group", "eye"}, {"layout", "etvr"}});
-    routes.push_back({{"id", "resonite"}, {"label", "Resonite"}, {"enabled", false}, {"host", osc_host},
+    routes.push_back({{"id", "resonite"}, {"label", "Plain OSC (in-world receivers)"}, {"enabled", false}, {"host", osc_host},
                       {"port", 9015}, {"layout", "resonite"}});
     if (listen_port > 0)
         routes.push_back({{"id", "echo"}, {"label", "Loopback echo"}, {"host", "127.0.0.1"}, {"port", listen_port},
