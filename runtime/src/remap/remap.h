@@ -10,14 +10,17 @@
 // The order of the steps for one value, which Trace records for the debug views:
 //   1. source     read `source` (default: the target name), or combine `source` and `source_b`
 //   2. normalize  (v - in_min) / (in_max - in_min), clamped to 0..1 when clamp_input is set
-//   3. deadzone   below `deadzone` -> 0, above `ceiling` -> 1, rescaled in between
+//                 (auto_calibrate replaces in_min / in_max with the range seen so far)
+//   3. deadzone   below `deadzone` -> 0, above `ceiling` -> 1, rescaled in between, then `center_deadzone` around 0.5
 //   4. invert     1 - v
 //   5. curve      the shaping curve (linear, gamma, smoothstep, ...)
 //   6. gain       v * gain + offset
-//   7. output     0..1 -> out_min..out_max, clamped to the output range when clamp_output is set
-//   8. smoothing  EMA or One Euro over time
-//   9. rate limit at most max_speed units per second (0 = off)
+//   7. output     0..1 -> out_min..out_max, blended with the source by `mix`, then clamped to the output range when
+//                 clamp_output is set
+//   8. smoothing  EMA or One Euro over time, then `hysteresis`
+//   9. rate limit at most max_speed units per second (0 = off), max_speed_fall when falling, then `snap`
 // Signed signals (gaze X/Y, which use -1..1) use in_min = -1 and out_min = -1, so the same steps apply.
+// A source sample with a confidence below min_confidence holds the last output.
 
 #include "model/postprocess/one_euro.h"
 #include "state/expression_state.h"
@@ -88,6 +91,17 @@ struct ParamMap {
     OneEuroParams one_euro{};
     float max_speed = 0;               // Units per second, 0 = off.
 
+    // Added options (each default is a no-op).
+    float combine_weight = 0.5f;       // The weight of source_b for Combine::Average (0.5 = plain average).
+    float center_deadzone = 0;         // A deadzone around the normalized middle (0.5), for signed signals, 0..0.45.
+    float mix = 1;                     // The strength of the mapping: 0 = the source value, 1 = fully mapped.
+    bool auto_calibrate = false;       // Widens the input range to the source range seen so far (Baballonia style).
+    float min_confidence = 0;          // Holds the last output while the source confidence is below this.
+    float ema_alpha_fall = 0;          // The EMA weight while the value falls, 0 = the same as ema_alpha.
+    float max_speed_fall = 0;          // The rate limit while the value falls, 0 = the same as max_speed.
+    float hysteresis = 0;              // Ignores changes smaller than this fraction of the output range.
+    float snap = 0;                    // Snaps to out_min / out_max within this fraction of the output range.
+
     bool operator==(const ParamMap &) const = default;
 };
 
@@ -125,6 +139,8 @@ struct Trace {
 float shape(const ParamMap &p, float source_value, Trace *trace = nullptr);
 // Combines two inputs as `p.combine` says.
 float combine(Combine c, float a, float b);
+// The same with the weight of b for Combine::Average (0.5 = plain average).
+float combine(Combine c, float a, float b, float weight);
 
 // The stateful mapper for all signals. It is not thread safe; RemapStage serialises access.
 class Engine {
