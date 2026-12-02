@@ -26,6 +26,25 @@ so a problem in the runtime never affects SteamVR.
 Work in progress. The mouth and eye models are prototypes; the runtime keeps models swappable so better ones can be
 dropped in.
 
+## Tuning suite (this fork)
+
+This fork adds tools for tuning and debugging the tracking, used from a browser on your PC (a tuning web UI that
+the runtime serves) or in VR (the Babble tab):
+
+- **Live view:** the eye and face camera previews, and every tracked value before and after remapping.
+- **Remapping:** per-signal sliders (ranges, deadzones, curves, gain, smoothing, rate limits), combining signals,
+  calibration, and profiles.
+- **Eyes:** linking the two eyes (lid sync with winks, blink coupling, gaze vergence) and a guided per-eye
+  calibration.
+- **OSC:** routes that send face and eye to any host:port in the VRCFT v2, Baballonia, EyeTrackVR, Resonite or a
+  custom layout, and a monitor that shows every OSC message sent and received.
+- **Custom face models:** run your own `.onnx` or `.pte` model.
+- **Personal face training:** prompted expressions, recorded and redone step by step, then a fast correction or a
+  whole face model trained on the headset.
+
+Guide: [docs/tuning-suite.md](docs/tuning-suite.md). Building and installing the fork:
+[docs/building.md](docs/building.md).
+
 ## Install
 
 On the Steam Frame, switch to Desktop Mode, open Konsole and paste:
@@ -46,6 +65,9 @@ Until further notice, this [VRCFT Module](https://raw.githubusercontent.com/Proj
 1. Get the source on a PC and copy it to the headset.
 2. Build ExecuTorch once, then build the driver, on the headset.
 3. Register the driver with `vrpathreg.sh`, then restart SteamVR.
+
+The step-by-step version, with SSH setup, dependencies and the `babble` helper command, is in
+[docs/building.md](docs/building.md).
 
 
 ## Build profiles
