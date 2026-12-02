@@ -628,7 +628,8 @@ TEST_CASE("remap param schema covers every ParamMap JSON key") {
                 CHECK(std::any_of(schema.begin(), schema.end(), [&](const json &x) { return x.at("key") == k; }));
     }
     // The target is the map key, so the editor does not show it.
-    for (const auto &[key, v] : to_json(ParamMap{}).items()) {
+    const json param_json = to_json(ParamMap{});   // Named: items() would dangle on a temporary.
+    for (const auto &[key, v] : param_json.items()) {
         CAPTURE(key);
         CHECK((key == "target" || keys.count(key)));
     }

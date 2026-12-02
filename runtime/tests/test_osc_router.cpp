@@ -314,9 +314,10 @@ TEST_CASE("osc router: the route schema covers every route and mapping field") {
             CHECK(e["options"].size() == e["labels"].size());
         }
     }
-    for (const auto &[k, v] : to_json(Route{}).items())
+    const json route_json = to_json(Route{});   // Named: items() would dangle on a temporary.
+    for (const auto &[k, v] : route_json.items())
         CHECK_MESSAGE(keys.count(k), k);
-    CHECK(keys.size() == to_json(Route{}).size());
+    CHECK(keys.size() == route_json.size());
 
     const json *layout = nullptr, *custom = nullptr;
     for (const auto &e : s) {
@@ -335,7 +336,8 @@ TEST_CASE("osc router: the route schema covers every route and mapping field") {
     for (const auto &f : (*custom)["fields"])
         fields.insert(f["key"].get<std::string>());
     Mapping bm = map_of("/a", "a", ValueType::Binary);
-    for (const auto &[k, v] : to_json(bm).items())
+    const json bm_json = to_json(bm);
+    for (const auto &[k, v] : bm_json.items())
         CHECK_MESSAGE(fields.count(k), k);
     CHECK((*custom)["functions"].size() == 12);
 }
@@ -697,6 +699,7 @@ TEST_CASE("osc router: set_routes swaps routes, and a bad list changes nothing")
     Route ra = make_route("swap", a.port, "custom");
     ra.custom = {map_of("/v", "jawOpen")};
     ra.only_changed = false;
+    ra.keepalive_s = 0;   // No timed resends, so each update gives exactly one message.
     RouterSink sink(json{{"routes", json::array({to_json(ra)})}}, SinkDeps{"router_swap", threads, state, stats});
     REQUIRE(sink.routes().size() == 1);
     REQUIRE(sink.start());
@@ -722,6 +725,7 @@ TEST_CASE("osc router: set_routes swaps routes, and a bad list changes nothing")
     CHECK(sink.set_option("routes", json::array({to_json(rb)})));
     CHECK(sink.routes() == std::vector<Route>{rb});
     a.collect(100);   // Drop anything that was in flight.
+    b.collect(200);   // A new route may send the current values (0.2) at once.
     set_values(state, {{"jawOpen", 0.3f}});
     auto got = decode_all(b.collect(500, 1));
     REQUIRE(got.size() == 1);

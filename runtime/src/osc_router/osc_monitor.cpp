@@ -217,6 +217,8 @@ struct Monitor::Listener {
     }
 };
 
+Monitor::Monitor() = default;
+
 Monitor::~Monitor() {
     std::map<int, std::unique_ptr<Listener>> l;
     {

@@ -159,6 +159,7 @@ public:
     bool listen(int port, std::string *error = nullptr);
     void unlisten(int port);
     std::vector<int> listening() const;
+    Monitor();
     ~Monitor();
 
 private:
