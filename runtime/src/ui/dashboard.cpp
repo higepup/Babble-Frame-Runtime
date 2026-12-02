@@ -76,7 +76,7 @@ void Dashboard::set_status(const Status &s) {
         s.log_file != status_.log_file || s.choice_hints != status_.choice_hints || s.capture != status_.capture ||
         s.update != status_.update || s.link.native != status_.link.native || s.link.osc != status_.link.osc ||
         s.link.more != status_.link.more || s.outputs != status_.outputs || s.pc_address != status_.pc_address ||
-        s.output_error != status_.output_error || s.cameras != status_.cameras)
+        s.output_error != status_.output_error || s.cameras != status_.cameras || s.train != status_.train)
         dirty_ = true;
     status_ = s;
 }
@@ -164,6 +164,11 @@ void Dashboard::open_keyboard(const std::string &id) {
 std::vector<std::pair<std::string, nlohmann::json>> Dashboard::take_changes() {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::exchange(changes_, {});
+}
+
+std::vector<std::string> Dashboard::take_train_requests() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(train_requests_, {});
 }
 
 bool Dashboard::create_overlays() {
@@ -407,6 +412,8 @@ void Dashboard::run() {
             }
             if (r.edit_text)
                 keyboard_for = r.edit_text;
+            if (r.train)
+                train_requests_.push_back(*r.train);
             if (r.camera && *r.camera != status_.camera) {
                 status_.camera = *r.camera;
                 changes_.emplace_back("/sources/face/camera", *r.camera);

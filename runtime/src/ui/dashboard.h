@@ -71,6 +71,8 @@ public:
     bool take_capture_check_request() { return capture_check_request_.exchange(false); }
     // Returns true if the user clicked the update pill.
     bool take_update_request() { return update_request_.exchange(false); }
+    // Returns the Train page actions since the last call, in order (see DashboardView::ClickResult::train).
+    std::vector<std::string> take_train_requests();
 
 private:
     void run();
@@ -93,10 +95,11 @@ private:
     std::thread thread_;
     std::atomic<bool> stop_{false};
 
-    std::mutex mutex_;   // This mutex guards status_, choices_, changes_ and dirty_.
+    std::mutex mutex_;   // This mutex guards status_, choices_, changes_, train_requests_ and dirty_.
     Status status_;
     std::vector<Choice> choices_;
     std::vector<std::pair<std::string, nlohmann::json>> changes_;
+    std::vector<std::string> train_requests_;
     bool dirty_ = true;
     std::atomic<bool> visualizer_request_{false};
     std::atomic<bool> restart_request_{false};

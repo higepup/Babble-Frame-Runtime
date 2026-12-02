@@ -691,6 +691,175 @@ TEST_CASE("the eye page opens the Data Sources and Modifiers pages, and back ret
     CHECK(view.page() == DashboardView::Page::Eye);
 }
 
+namespace {
+
+// A routine of 30 steps in 7 groups, with the neutral step and one tongue step recorded.
+TrainView train_view() {
+    TrainView t;
+    t.available = true;
+    const std::vector<std::pair<std::string, std::vector<std::string>>> groups = {
+        {"Neutral", {"neutral"}},
+        {"Jaw", {"jaw_open", "jaw_left", "jaw_right", "jaw_forward"}},
+        {"Mouth", {"smile", "frown", "mouth_left", "mouth_right", "pucker", "funnel"}},
+        {"Lips", {"lips_in", "upper_up", "lower_down", "press", "stretch", "roll"}},
+        {"Cheeks", {"puff", "suck", "squint", "cheek_left"}},
+        {"Tongue", {"tongue_out", "tongue_left", "tongue_right", "tongue_up", "tongue_down", "tongue_roll"}},
+        {"Nose", {"sneer", "nose_left", "nose_right"}}};
+    for (const auto &[group, ids] : groups)
+        for (const auto &id : ids)
+            t.steps.push_back({id, id, group, false, 0, 0});
+    t.steps[0].recorded = true;
+    t.steps[0].samples = 412;
+    t.steps[0].quality = 0.9f;
+    for (auto &st : t.steps)
+        if (st.id == "tongue_left") {
+            st.recorded = true;
+            st.samples = 380;
+            st.quality = 0.2f;
+        }
+    t.correction_ready = true;
+    t.correction_error = 0.042f;
+    t.cnn_available = true;
+    t.cnn_model = "personal.onnx";
+    t.message = "Correction trained on 792 samples.";
+    return t;
+}
+
+// Clicks a grid over the area above the page buttons, and returns every Train action that it finds.
+std::set<std::string> train_actions(DashboardView &view) {
+    std::set<std::string> found;
+    const auto page = view.page();
+    for (float y = 4; y < 636; y += 6)
+        for (float x = 4; x < DashboardView::kWidth; x += 6) {
+            if (auto r = view.click({x, y}); r.train)
+                found.insert(*r.train);
+            view.set_page(page);   // Back and the cog change the page.
+        }
+    return found;
+}
+
+}
+
+TEST_CASE("the front page opens the Train page only when training is available") {
+    DashboardView view;
+    REQUIRE(view.load_fonts(kFonts));
+    Canvas c(DashboardView::kWidth, DashboardView::kHeight);
+    Status s{true, Worn::Yes, on(Health::Working, 120), on(Health::Working, 90)};
+    const Point button{DashboardView::kWidth - 56.f - 60, 74};   // The button is at the top right.
+    view.render(c, s, rates(), std::nullopt);
+    view.click(button);
+    CHECK(view.page() == DashboardView::Page::Home);
+    s.train = train_view();
+    view.render(c, s, rates(), std::nullopt);
+    CHECK(view.click(button).redraw);
+    REQUIRE(view.page() == DashboardView::Page::Train);
+    view.render(c, s, rates(), std::nullopt);
+    view.click({60, 70});   // Back goes to the front page.
+    CHECK(view.page() == DashboardView::Page::Home);
+}
+
+TEST_CASE("the Train page lists the steps by group on pages, with actions for steps, groups and trainers") {
+    DashboardView view;
+    REQUIRE(view.load_fonts(kFonts));
+    Canvas c(DashboardView::kWidth, DashboardView::kHeight);
+    Status s{true, Worn::Yes, on(Health::Working, 120), on(Health::Working, 90)};
+    s.train = train_view();
+    view.set_page(DashboardView::Page::Train);
+    view.render(c, s, rates(), std::nullopt);
+    auto found = train_actions(view);
+    for (const char *want : {"record_all", "record_missing", "new_session", "train_correction", "use_correction",
+                             "train_model", "use_model", "record:neutral", "forget:neutral", "record:jaw_open",
+                             "record:jaw_open,jaw_left,jaw_right,jaw_forward"}) {
+        CAPTURE(want);
+        CHECK(found.count(want));
+    }
+    CHECK_FALSE(found.count("forget:jaw_open"));     // A step without a take has nothing to forget.
+    CHECK_FALSE(found.count("record:tongue_out"));   // The tongue steps are on a later page.
+    CHECK_FALSE(found.count("stop"));
+    CHECK_FALSE(found.count("cancel_model"));
+
+    // Next is at the right end of the list, below it. Go through the pages and collect what they offer.
+    const Point next{640, 674};
+    std::set<std::string> all = found;
+    for (int i = 0; i < 10; i++) {
+        view.render(c, s, rates(), std::nullopt);
+        view.click(next);
+        view.render(c, s, rates(), std::nullopt);
+        for (const auto &a : train_actions(view))
+            all.insert(a);
+    }
+    for (const auto &st : s.train.steps) {
+        CAPTURE(st.id);
+        CHECK(all.count("record:" + st.id));
+        CHECK(all.count("forget:" + st.id) == size_t(st.recorded));
+    }
+    CHECK(all.count("record:tongue_out,tongue_left,tongue_right,tongue_up,tongue_down,tongue_roll"));
+    CHECK(all.count("record:sneer,nose_left,nose_right"));
+    // On the last page, the first page is no longer shown.
+    view.render(c, s, rates(), std::nullopt);
+    CHECK_FALSE(train_actions(view).count("record:neutral"));
+
+    // The switch of the correction removes it when it is in use. A running model can be cancelled.
+    s.train.correction_active = true;
+    s.train.cnn_running = true;
+    s.train.cnn_progress = 0.4f;
+    s.train.cnn_text = "epoch 8/20, loss 0.012";
+    view.render(c, s, rates(), std::nullopt);
+    found = train_actions(view);
+    CHECK(found.count("remove_correction"));
+    CHECK_FALSE(found.count("use_correction"));
+    CHECK(found.count("cancel_model"));
+    CHECK_FALSE(found.count("train_model"));
+    CHECK_FALSE(found.count("use_model"));
+
+    // Without PyTorch, the model cannot train.
+    s.train.cnn_running = false;
+    s.train.cnn_available = false;
+    s.train.cnn_unavailable = "Python with torch was not found.";
+    view.render(c, s, rates(), std::nullopt);
+    found = train_actions(view);
+    CHECK_FALSE(found.count("train_model"));
+    CHECK(found.count("train_correction"));
+}
+
+TEST_CASE("while a step records, the Train page shows the prompt, a strength bar and only Stop") {
+    DashboardView view;
+    REQUIRE(view.load_fonts(kFonts));
+    Canvas c(DashboardView::kWidth, DashboardView::kHeight);
+    Status s{true, Worn::Yes, on(Health::Working, 120), on(Health::Working, 90)};
+    s.train = train_view();
+    s.train.phase = "hold";
+    s.train.step_label = "Tongue out";
+    s.train.instruction = "Stick your tongue straight out";
+    s.train.phase_left_s = 1.4f;
+    s.train.label = 0.5f;
+    s.train.queue_pos = 2;
+    s.train.queue_len = 12;
+    s.train.frames_ok = false;
+    view.set_page(DashboardView::Page::Train);
+    view.render(c, s, rates(), std::nullopt);
+    CHECK(train_actions(view) == std::set<std::string>{"stop"});
+    view.render(c, s, rates(), std::nullopt);
+    const auto r = view.click({DashboardView::kWidth - 56.f - 130, 670});   // Stop is at the bottom right.
+    REQUIRE(r.train);
+    CHECK(*r.train == "stop");
+
+    // The strength bar is green in the hold phase and fills to the label, from x 96 to x 1104 at y 546.
+    const auto green = [&](int x) {
+        const uint8_t *p = c.data() + (size_t(564) * DashboardView::kWidth + x) * 4;
+        return p[0] == 0x3f && p[1] == 0xcf && p[2] == 0x73;
+    };
+    view.render(c, s, rates(), std::nullopt);
+    CHECK(green(300));
+    CHECK_FALSE(green(900));
+    for (const char *phase : {"prep", "relax", "ramp", "release"}) {   // Each phase draws without problems.
+        s.train.phase = phase;
+        s.train.frames_ok = true;
+        view.render(c, s, rates(), std::nullopt);
+        CHECK(train_actions(view) == std::set<std::string>{"stop"});
+    }
+}
+
 TEST_CASE("a choice sends whole numbers as integers, so integer-only settings accept them") {
     Choice level{"/pipelines/gaze/smoothing", "Gaze Smoothing", "", "", {0, 1, 2, 3}};
     level.value = 2;

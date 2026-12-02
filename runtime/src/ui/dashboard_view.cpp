@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <tuple>
 
 namespace babble::ui {
 
@@ -145,6 +146,37 @@ const UsbCamera::Size *find_size(const UsbCamera &cam, const UsbCamera::Settings
     return nullptr;
 }
 
+bool train_recording(const TrainView &t) { return !t.phase.empty() && t.phase != "idle"; }
+
+// Returns the phase of the recording in plain words.
+std::string phase_words(const TrainView &t) {
+    if (t.phase == "prep")
+        return "Get ready";
+    if (t.phase == "relax")
+        return "Relax";
+    if (t.phase == "ramp")
+        return "Now: " + t.instruction;
+    if (t.phase == "hold")
+        return "Hold it";
+    if (t.phase == "release")
+        return "Relax again";
+    return t.phase;
+}
+
+Color phase_color(const std::string &phase) {
+    if (phase == "prep")
+        return kAmber;
+    if (phase == "ramp")
+        return kAccentHover;
+    if (phase == "hold")
+        return kGreen;
+    return kText;
+}
+
+// The quality is how well the current model follows a step, so a poor step needs training most.
+const char *quality_word(float q) { return q >= 0.7f ? "Good" : q >= 0.4f ? "OK" : "Poor"; }
+Color quality_color(float q) { return q >= 0.7f ? kGreen : q >= 0.4f ? kAmber : kRed; }
+
 }
 
 std::string camera_setting_id(const std::string &camera_id) {
@@ -231,6 +263,8 @@ void DashboardView::render(Canvas &c, const Status &status, const std::vector<Ch
         render_camera_options(c, status);
     } else if (page_ == Page::CameraResolution) {
         render_camera_resolution(c, status);
+    } else if (page_ == Page::Train) {
+        render_train(c, status);
     } else {
         render_settings(c, choices, status);
     }
@@ -247,6 +281,8 @@ void DashboardView::render_home(Canvas &c, const Status &s) {
     medium_.draw(c, title_x, 78, "Babble Frame Runtime", 32, kText);
     regular_.draw(c, title_x, 108, BABBLE_VERSION_DISPLAY, 20, kMuted);
     render_update_pill(c, title_x + medium_.measure("Babble Frame Runtime", 32) + 20, 78, s.update);
+    if (s.train.available)   // The Train page records the face of the user for a personal model.
+        hits_.push_back({Hit::OpenTrain, render_button(c, W - kMargin, 42, "Train Face", false)});
 
     render_eye(c, kMargin, 146, "Left Eye", s.eyes[0]);
     render_eye(c, W - kMargin - kEyeGroupW, 146, "Right Eye", s.eyes[1]);
@@ -1185,6 +1221,326 @@ void DashboardView::render_camera_resolution(Canvas &c, const Status &s) {
     }
 }
 
+void DashboardView::train_hit(const Rect &r, std::string action) {
+    Hit h{Hit::TrainAction, r};
+    h.text = std::move(action);
+    hits_.push_back(h);
+}
+
+Rect DashboardView::render_small_button(Canvas &c, float right, float y, const std::string &text, bool primary,
+                                        float min_w) {
+    const float px = 22, pad = 18, h = 44;
+    const float tw = medium_.measure(text, px), w = std::max({h, min_w, tw + 2 * pad});
+    const Rect r{right - w, y, w, h};
+    c.fill_rect(r, primary ? (hovered(r) ? kAccentHover : kAccent) : (hovered(r) ? kOnCardHover : kOnCard), 4);
+    medium_.draw(c, r.x + (w - tw) / 2, r.y + (h + medium_.cap_height(px)) / 2, text, px, kText);
+    return r;
+}
+
+float DashboardView::draw_wrapped(Canvas &c, const Font &f, float x, float y, float max_w, const std::string &text,
+                                  float px, Color color, float line_h, int max_lines) {
+    std::vector<std::string> lines;
+    std::string line;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t next = text.find(' ', pos);
+        if (next == std::string::npos)
+            next = text.size();
+        const std::string word = text.substr(pos, next - pos);
+        const std::string tryline = line.empty() ? word : line + " " + word;
+        if (!line.empty() && f.measure(tryline, px) > max_w) {
+            lines.push_back(line);
+            line = word;
+        } else {
+            line = tryline;
+        }
+        pos = next + 1;
+    }
+    if (!line.empty())
+        lines.push_back(line);
+    // The last line that shows gets the rest of the text, shortened to fit.
+    if (max_lines > 0 && lines.size() > size_t(max_lines)) {
+        for (size_t i = size_t(max_lines); i < lines.size(); i++)
+            lines[size_t(max_lines) - 1] += " " + lines[i];
+        lines.resize(size_t(max_lines));
+    }
+    float baseline = y;
+    for (size_t i = 0; i < lines.size(); i++) {
+        baseline = y + float(i) * line_h;
+        f.draw(c, x, baseline, fit(f, lines[i], px, max_w), px, color);
+    }
+    return baseline;
+}
+
+// Draws the Train page: the prompt while a step records, and else the steps and the trainers.
+void DashboardView::render_train(Canvas &c, const Status &s) {
+    const TrainView &t = s.train;
+    const float W = float(c.width());
+    render_back(c, "Train Face");
+    if (train_recording(t)) {
+        render_train_recording(c, t);
+        return;
+    }
+    // The actions for the whole routine are at the top right. The main action is the one that the user needs next.
+    const bool any = std::any_of(t.steps.begin(), t.steps.end(), [](const TrainStep &st) { return st.recorded; });
+    const bool missing = std::any_of(t.steps.begin(), t.steps.end(), [](const TrainStep &st) { return !st.recorded; });
+    float right = W - kMargin;
+    for (const auto &[label, action, primary] :
+         {std::tuple<const char *, const char *, bool>{"New Session", "new_session", false},
+          {"Record Missing", "record_missing", any && missing},
+          {"Record All", "record_all", !any}}) {
+        const Rect r = render_button(c, right, 42, label, primary);
+        train_hit(r, action);
+        right = r.x - 16;
+    }
+    // The steps are at the left and the trainers at the right.
+    const float panel_w = 440;
+    render_train_steps(c, t, kMargin, W - 2 * kMargin - panel_w - 24);
+    render_train_panel(c, t, W - kMargin - panel_w, panel_w);
+}
+
+// Draws the prompt for the step that records now, with large text that is easy to read in the headset.
+void DashboardView::render_train_recording(Canvas &c, const TrainView &t) {
+    const float W = float(c.width());
+    // The progress through the queue is at the top right.
+    const size_t len = std::max<size_t>(t.queue_len, 1), pos = std::min(t.queue_pos + 1, len);
+    const std::string progress = "Step " + std::to_string(pos) + " of " + std::to_string(len);
+    medium_.draw(c, W - kMargin - medium_.measure(progress, 30), 86, progress, 30, kMuted);
+    const Rect queue{kMargin, 116, W - 2 * kMargin, 6};
+    c.fill_rect(queue, kLine, 3);
+    c.fill_rect({queue.x, queue.y, queue.w * float(pos - 1) / float(len), queue.h}, kAccent, 3);
+
+    const Rect card{kMargin, 138, W - 2 * kMargin, 470};
+    c.fill_rect(card, kCard, 6);
+    const float tx = card.x + 40, inner = card.w - 80;
+    // The countdown of the phase is at the top right of the card.
+    const std::string secs = std::to_string(int(std::ceil(std::max(0.0f, t.phase_left_s))));
+    const float secs_w = medium_.measure(secs, 96);
+    medium_.draw(c, card.x + card.w - 40 - 34 - secs_w, card.y + 116, secs, 96, kText);
+    regular_.draw(c, card.x + card.w - 40 - 26, card.y + 116, "s", 34, kMuted);
+    const float text_w = inner - secs_w - 70;
+    regular_.draw(c, tx, card.y + 56, fit(regular_, t.step_label, 28, text_w), 28, kMuted);
+
+    // The phase is the largest text. The ramp phase already says what to do, so the instruction is not repeated.
+    float y = draw_wrapped(c, medium_, tx, card.y + 130, text_w, phase_words(t), 56, phase_color(t.phase), 66, 2);
+    if (t.phase != "ramp")
+        draw_wrapped(c, regular_, tx, y + 62, inner, t.instruction, 38, kText, 48, 2);
+
+    if (!t.frames_ok) {
+        c.fill_circle(tx + 10, card.y + 334, 10, kRed);
+        medium_.draw(c, tx + 34, card.y + 344, "No face camera frames", 30, kRed);
+    }
+    // The strength bar follows the label, so that the user can match the strength of the expression.
+    const float label = std::clamp(t.label, 0.0f, 1.0f);
+    regular_.draw(c, tx, card.y + 392, "Strength", 24, kMuted);
+    char pct[16];
+    snprintf(pct, sizeof(pct), "%.0f%%", double(label) * 100);
+    regular_.draw(c, tx + inner - regular_.measure(pct, 24), card.y + 392, pct, 24, kMuted);
+    const Rect bar{tx, card.y + 408, inner, 36};
+    c.fill_rect(bar, kOnCard, 6);
+    if (label > 0)
+        c.fill_rect({bar.x, bar.y, std::max(bar.h, bar.w * label), bar.h}, t.phase == "hold" ? kGreen : kAccent, 6);
+
+    // The Stop button is large, because the user looks at the prompt and not at the controls.
+    const Rect stop{W - kMargin - 260, 626, 260, 88};
+    const bool hover = hovered(stop);
+    c.fill_rect(stop, hover ? Color::hex(0xf36e6a) : kRed, 6);
+    medium_.draw(c, stop.x + (stop.w - medium_.measure("Stop", 34)) / 2, stop.y + (stop.h + medium_.cap_height(34)) / 2,
+                 "Stop", 34, kText);
+    train_hit(stop, "stop");
+    if (!t.message.empty())
+        regular_.draw(c, 150, 680, fit(regular_, t.message, 22, stop.x - 32 - 150), 22, kMuted);
+}
+
+// Draws the steps by group, on pages that Prev and Next change. Each group and each step can be recorded again.
+void DashboardView::render_train_steps(Canvas &c, const TrainView &t, float x, float w) {
+    constexpr float kHead = 52, kRow = 58, kTop = 132, kBottom = 628;
+    if (t.steps.empty()) {
+        regular_.draw(c, x, kTop + 40, "There are no steps to record.", 24, kMuted);
+        return;
+    }
+    // Keep the groups in the order of the routine.
+    std::vector<std::pair<std::string, std::vector<size_t>>> groups;
+    for (size_t i = 0; i < t.steps.size(); i++) {
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const auto &g) { return g.first == t.steps[i].group; });
+        if (it == groups.end()) {
+            groups.emplace_back(t.steps[i].group, std::vector<size_t>{});
+            it = groups.end() - 1;
+        }
+        it->second.push_back(i);
+    }
+    // A line is a group header (step == npos) or a step. A group that goes on to the next page repeats its header.
+    struct Line {
+        size_t group, step;
+    };
+    constexpr size_t kHeader = size_t(-1);
+    std::vector<std::vector<Line>> pages(1);
+    float used = 0;
+    for (size_t g = 0; g < groups.size(); g++) {
+        if (used > 0 && used + kHead + kRow > kBottom - kTop) {
+            pages.emplace_back();
+            used = 0;
+        }
+        pages.back().push_back({g, kHeader});
+        used += kHead;
+        for (size_t i : groups[g].second) {
+            if (used + kRow > kBottom - kTop) {
+                pages.emplace_back();
+                pages.back().push_back({g, kHeader});
+                used = kHead;
+            }
+            pages.back().push_back({g, i});
+            used += kRow;
+        }
+    }
+    train_page_ = std::min(train_page_, pages.size() - 1);
+
+    float y = kTop;
+    for (const Line &l : pages[train_page_]) {
+        const auto &[group, ids] = groups[l.group];
+        if (l.step == kHeader) {
+            const size_t done = size_t(std::count_if(ids.begin(), ids.end(), [&](size_t i) { return t.steps[i].recorded; }));
+            std::string all = "record:";
+            for (size_t k = 0; k < ids.size(); k++)
+                all += (k ? "," : "") + t.steps[ids[k]].id;
+            const Rect b = render_small_button(c, x + w, y + 4, done ? "Redo Group" : "Record Group", false);
+            train_hit(b, all);
+            const std::string name = group.empty() ? "Other" : group;
+            medium_.draw(c, x + 4, y + 36, fit(medium_, name, 26, 260), 26, kText);
+            const std::string count = std::to_string(done) + " of " + std::to_string(ids.size()) + " recorded";
+            const float cx = x + 4 + std::min(260.0f, medium_.measure(name, 26)) + 20;
+            regular_.draw(c, cx, y + 36, fit(regular_, count, 20, b.x - 16 - cx), 20, kMuted);
+            y += kHead;
+            continue;
+        }
+        const TrainStep &st = t.steps[l.step];
+        const Rect row{x, y + 3, w, kRow - 8};
+        c.fill_rect(row, kCard, 6);
+        const float mid = row.y + row.h / 2;
+        if (st.recorded) {   // Draw a check mark.
+            c.line(row.x + 16, mid, row.x + 24, mid + 8, 4, kGreen);
+            c.line(row.x + 24, mid + 8, row.x + 38, mid - 9, 4, kGreen);
+        } else {
+            c.stroke_rect({row.x + 17, mid - 10, 20, 20}, kGrey, 10, 2);
+        }
+        float right = row.x + row.w - 7;
+        if (st.recorded) {   // The × button forgets the take, so that training does not use it.
+            const Rect fx = render_small_button(c, right, row.y + 3, "×", false, 52);
+            train_hit(fx, "forget:" + st.id);
+        }
+        right -= 52 + 8;
+        const Rect rec = render_small_button(c, right, row.y + 3, st.recorded ? "Redo" : "Record", !st.recorded, 104);
+        train_hit(rec, "record:" + st.id);
+        right = rec.x - 14;
+        std::string detail = "Not recorded";
+        if (st.recorded) {
+            const char *word = quality_word(st.quality);
+            const Color qc = quality_color(st.quality);
+            const Rect pill{right - 70, mid - 14, 70, 28};
+            c.fill_rect(pill, qc.with_alpha(56), 14);
+            medium_.draw(c, pill.x + (pill.w - medium_.measure(word, 18)) / 2, mid + medium_.cap_height(18) / 2, word, 18,
+                         qc);
+            right = pill.x - 12;
+            detail = std::to_string(st.samples) + " samples";
+        }
+        const float dw = regular_.measure(detail, 19);
+        regular_.draw(c, right - dw, mid + regular_.cap_height(19) / 2, detail, 19, kMuted);
+        const float lx = row.x + 52;
+        medium_.draw(c, lx, mid + medium_.cap_height(23) / 2, fit(medium_, st.label, 23, right - dw - 16 - lx), 23,
+                     st.recorded ? kText : kMuted);
+        y += kRow;
+    }
+
+    if (pages.size() < 2)
+        return;
+    // The page buttons are at the right of the Dashboard button.
+    const float by = 642;
+    const std::string where = std::to_string(train_page_ + 1) + " / " + std::to_string(pages.size());
+    const float next_w = medium_.measure("Next", 24) + 48;
+    if (train_page_ + 1 < pages.size()) {
+        Hit h{Hit::TrainPage, render_button(c, x + w, by, "Next", false)};
+        h.value = 1;
+        hits_.push_back(h);
+    }
+    const float ww = regular_.measure(where, 24), wx = x + w - next_w - 24 - ww;
+    regular_.draw(c, wx, by + 32 + regular_.cap_height(24) / 2, where, 24, kMuted);
+    if (train_page_ > 0) {
+        Hit h{Hit::TrainPage, render_button(c, wx - 24, by, "Prev", false)};
+        h.value = -1;
+        hits_.push_back(h);
+    }
+}
+
+// Draws the two trainers: the fast correction of the current model, and the personal model, with the last message.
+void DashboardView::render_train_panel(Canvas &c, const TrainView &t, float x, float w) {
+    const float tx = x + 20, inner = w - 40;
+    char buf[96];
+    {
+        const Rect card{x, 132, w, 256};
+        c.fill_rect(card, kCard, 6);
+        medium_.draw(c, tx, card.y + 42, "Correction", 26, kText);
+        draw_wrapped(c, regular_, tx, card.y + 74, inner, "Fits the current model to your face. Takes seconds.", 20,
+                     kMuted, 26, 2);
+        // The switch applies the trained correction or removes it.
+        std::string state = "Not trained yet";
+        if (t.correction_ready) {
+            snprintf(buf, sizeof(buf), "Error %.3f", double(t.correction_error));
+            state = buf;
+            const Rect sw{x + w - 20 - 92, card.y + 120, 92, 52};
+            const Rect hit{sw.x - 70, sw.y - 6, x + w - (sw.x - 70), sw.h + 12};
+            render_switch(c, sw, t.correction_active, hovered(hit), kGreen);
+            regular_.draw(c, sw.x - 56, sw.y + 26 + regular_.cap_height(21) / 2, "Use", 21, kText);
+            train_hit(hit, t.correction_active ? "remove_correction" : "use_correction");
+        }
+        c.fill_circle(tx + 7, card.y + 146, 7, t.correction_active ? kGreen : kGrey);
+        regular_.draw(c, tx + 24, card.y + 146 + regular_.cap_height(22) / 2, state, 22, kText);
+        const std::string label = t.correction_ready ? "Retrain Correction" : "Train Correction";
+        train_hit(render_button(c, tx + medium_.measure(label, 24) + 48, card.y + 178, label, !t.correction_ready, true),
+                  "train_correction");
+    }
+    {
+        const Rect card{x, 404, w, 252};
+        c.fill_rect(card, kCard, 6);
+        medium_.draw(c, tx, card.y + 42, "Personal Model", 26, kText);
+        draw_wrapped(c, regular_, tx, card.y + 74, inner, "A new model, trained on this headset. Takes minutes.", 20,
+                     kMuted, 26, 2);
+        const float by = card.y + 172;
+        if (!t.cnn_available) {
+            // The button is grey, and the reason replaces the progress.
+            draw_wrapped(c, regular_, tx, card.y + 134, inner,
+                         t.cnn_unavailable.empty() ? "Not available on this headset." : t.cnn_unavailable, 20, kGrey,
+                         26, 1);
+            const float bw = medium_.measure("Train Model", 24) + 48;
+            c.fill_rect({tx, by, bw, 64}, kOnCard, 4);
+            medium_.draw(c, tx + 24, by + (64 + medium_.cap_height(24)) / 2, "Train Model", 24, kGrey);
+        } else if (t.cnn_running) {
+            const float p = std::clamp(t.cnn_progress, 0.0f, 1.0f);
+            const Rect bar{tx, card.y + 118, inner, 14};
+            c.fill_rect(bar, kOnCard, 4);
+            if (p > 0)
+                c.fill_rect({bar.x, bar.y, std::max(8.0f, bar.w * p), bar.h}, kAccent, 4);
+            snprintf(buf, sizeof(buf), "%.0f%%", double(p) * 100);
+            const float pw = regular_.measure(buf, 20);
+            regular_.draw(c, tx + inner - pw, card.y + 158, buf, 20, kMuted);
+            regular_.draw(c, tx, card.y + 158, fit(regular_, t.cnn_text.empty() ? "Training…" : t.cnn_text, 20,
+                                                   inner - pw - 16),
+                          20, kText);
+            train_hit(render_button(c, tx + medium_.measure("Cancel", 24) + 48, by, "Cancel", false, true),
+                      "cancel_model");
+        } else {
+            const std::string state = !t.cnn_text.empty() ? t.cnn_text : !t.cnn_model.empty() ? "A model is ready." : "";
+            regular_.draw(c, tx, card.y + 148, fit(regular_, state, 20, inner), 20, kMuted);
+            const Rect train = render_button(c, tx + medium_.measure("Train Model", 24) + 48, by, "Train Model",
+                                             t.cnn_model.empty() && t.correction_ready, true);
+            train_hit(train, "train_model");
+            if (!t.cnn_model.empty())
+                train_hit(render_button(c, x + w - 20, by, "Use Model", true, true), "use_model");
+        }
+    }
+    if (!t.message.empty())
+        draw_wrapped(c, regular_, x, 686, w, t.message, 21, kMuted, 28, 2);
+}
+
 void DashboardView::render_cog(Canvas &c) {
     const float cx = 84, cy = float(c.height()) - 84;
     const Rect hit{cx - 48, cy - 48, 96, 96};
@@ -1240,8 +1596,8 @@ DashboardView::ClickResult DashboardView::click(Point p) {
                     : page_ == Page::CameraResolution ? Page::CameraOptions
                     : page_ == Page::CameraOptions  ? Page::Cameras
                     : page_ == Page::Cameras        ? Page::Mouth
-                    : page_ == Page::Settings       ? Page::Home
-                                                    : Page::Settings;
+                    : page_ == Page::Settings || page_ == Page::Train ? Page::Home
+                                                                     : Page::Settings;
             out.redraw = true;
             break;
         case Hit::OpenOutputs:
@@ -1322,6 +1678,18 @@ DashboardView::ClickResult DashboardView::click(Point p) {
             break;
         case Hit::Refresh:
             out.refresh_cameras = true;
+            out.redraw = true;
+            break;
+        case Hit::OpenTrain:
+            page_ = Page::Train;
+            out.redraw = true;
+            break;
+        case Hit::TrainAction:
+            out.train = h.text;
+            out.redraw = true;
+            break;
+        case Hit::TrainPage:
+            train_page_ = h.value < 0 && train_page_ > 0 ? train_page_ - 1 : h.value > 0 ? train_page_ + 1 : train_page_;
             out.redraw = true;
             break;
         case Hit::Option:
