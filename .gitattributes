@@ -1,1 +1,9 @@
+* text=auto eol=lf
+*.png binary
+*.pte binary
 runtime/resources/models/*.pte filter=lfs diff=lfs merge=lfs -text
+*.bin binary
+*.pgm binary
+*.ttf binary
+*.zip binary
+*.so binary
