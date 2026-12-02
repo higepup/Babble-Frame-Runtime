@@ -695,8 +695,9 @@ const std::vector<LayoutInfo> &layout_table() {
         {"etvr", "EyeTrackVR / legacy eye",
          "EyeTrackVR's VRChat parameters (LeftEyeX, RightEyeX, EyesY, LeftEyeLidExpandedSqueeze, EyesDilation, ...).",
          "/avatar/parameters", 9000},
-        {"resonite", "Resonite / generic",
-         "Plain floats at <prefix>/eye/<signal> and <prefix>/face/<signal> for Resonite's OSC receivers or other apps.",
+        {"resonite", "Plain OSC (in-world receivers)",
+         "Plain floats at <prefix>/eye/<signal> and <prefix>/face/<signal>, for OSC receivers built in a world (such as "
+         "Resonite's) or other apps. Resonite's own Babble driver reads the Babble OSC output instead.",
          "/babble", 9010},
         {"passthrough", "Passthrough", "Every signal of the group as <prefix>/<signal>.", "/babble", 9100},
     };
@@ -918,8 +919,8 @@ std::vector<Route> default_routes() {
     add("vrchat_binary", "VRChat avatar (VRCFT v2, binary)", "vrcft_v2_binary", Group::All, 9000);
     add("baballonia", "Baballonia / VRCFT Babble module", "baballonia", Group::All, 8888);
     add("etvr", "EyeTrackVR eye parameters", "etvr", Group::Eye, 9000);
-    add("resonite_face", "Resonite face", "resonite", Group::Face, 9010);
-    add("resonite_eye", "Resonite eyes", "resonite", Group::Eye, 9011);
+    add("resonite_face", "Plain OSC face (in-world receivers)", "resonite", Group::Face, 9010);
+    add("resonite_eye", "Plain OSC eyes (in-world receivers)", "resonite", Group::Eye, 9011);
     add("passthrough", "All signals", "passthrough", Group::All, 9100);
     return out;
 }
