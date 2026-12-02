@@ -47,6 +47,9 @@ foreach(mod remap osc_router web)
     target_sources(babble_host_core PRIVATE ${mod_src})
 endforeach()
 target_sources(babble_host_core PRIVATE ${BABBLE_GENERATED_DIR}/web_assets.cpp)
+# Temporary stand-ins for modules that are not merged yet (removed at integration).
+file(GLOB stub_src CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stubs/*.cpp)
+target_sources(babble_host_core PRIVATE ${stub_src})
 target_compile_definitions(babble_host_core PUBLIC BABBLE_FRUNK_MOUTH=1 BABBLE_DEV_FEATURES=1 BABBLE_HOST=1)
 target_include_directories(babble_host_core
     PUBLIC ${RT}/src ${BABBLE_GENERATED_DIR}
