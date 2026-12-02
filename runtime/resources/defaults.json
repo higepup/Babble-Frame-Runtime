@@ -69,6 +69,14 @@
     "net": {
       "cpus": [0],
       "nice": 10
+    },
+    "remap": {
+      "cpus": [0, 1],
+      "nice": -2
+    },
+    "web": {
+      "cpus": [0, 1],
+      "nice": 10
     }
   },
   "sources": {
@@ -316,7 +324,26 @@
       "steam_link_log": "",
       "max_rate_hz": 0,
       "exclude": []
+    },
+    "router": {
+      "type": "osc_router",
+      "enabled": true,
+      "thread": "osc"
     }
+  },
+  "remap": {
+    "thread": "remap",
+    "profiles_dir": "remap_profiles"
+  },
+  "web": {
+    "enabled": true,
+    "thread": "web",
+    "bind": "0.0.0.0",
+    "port": 8099,
+    "token": "",
+    "max_clients": 16,
+    "static_dir": "",
+    "preview": { "fps": 15, "quality": 75, "max_size": 400 }
   },
   "arbiter": {
     "root": "/etc/babble-camera",

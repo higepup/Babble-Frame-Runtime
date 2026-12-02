@@ -4,3 +4,4 @@ build/
 /.babble-rev
 /captures
 /build-host/
+/.claude/

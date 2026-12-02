@@ -26,6 +26,9 @@
 #include "platform/eye_server_client.h"
 #include "platform/steamvr_client.h"
 #include "platform/steamvr_settings.h"
+#include "osc_router/osc_router.h"
+#include "remap/remap.h"
+#include "web/web_ui.h"
 #include "sink/babble_osc_sink.h"
 #include "sink/link_sink.h"
 #include "sink/record_sink.h"
@@ -364,7 +367,23 @@ int main(int argc, char **argv) {
     }
 
     StatsRegistry stats;
+    // The pipelines write raw_state, and the remap stage maps it into state, which the outputs read.
+    ExpressionState raw_state;
     ExpressionState state;
+    const json rcfg = cfg.value("remap", json::object());
+    remap::ProfileStore remap_profiles(paths::config_dir() / rcfg.value("profiles_dir", "remap_profiles"));
+    remap::RemapStage remap_stage(raw_state, state, thread_spec(threads, rcfg.value("thread", "remap"), "bbl-remap"));
+    {
+        const std::string active = remap_profiles.active();
+        std::string err;
+        if (auto p = remap_profiles.load(active, &err)) {
+            remap_stage.set_profile(*p);
+            LOG.info("remap: profile '%s' with %zu mapped signals", active.c_str(), p->params.size());
+        } else if (std::filesystem::exists(remap_profiles.dir() / (active + ".json"))) {
+            LOG.warn("remap: profile '%s' not loaded: %s", active.c_str(), err.c_str());
+        }
+    }
+    remap_stage.start();
     ArbiterPoll arbiter(cfg);
     // This is the only SteamVR connection of the runtime.
     SteamVrClient steamvr;
@@ -410,7 +429,9 @@ int main(int argc, char **argv) {
         return c;
     };
     auto sink_deps = [&](const std::string &name) {
-        return SinkDeps{name, threads, state, stats, BABBLE_VERSION_DISPLAY, BABBLE_PROFILE_NAME};
+        // The recorder keeps the raw values for datasets, and every other output gets the mapped values.
+        const bool raw = section(section(cfg, "sinks"), name.c_str()).value("type", "") == "record";
+        return SinkDeps{name, threads, raw ? raw_state : state, stats, BABBLE_VERSION_DISPLAY, BABBLE_PROFILE_NAME};
     };
     const json kcfg = cfg.value("sinks", json::object());
     for (auto it = kcfg.begin(); it != kcfg.end(); ++it) {
@@ -430,6 +451,13 @@ int main(int argc, char **argv) {
             frame_taps.push_back(sink.get());
         sinks.push_back({it.key(), std::move(sink), it.value().value("output", "")});
     }
+    // The web UI's camera preview is a frame tap, so it must exist before the pipelines.
+    const json wcfg = cfg.value("web", json::object());
+    std::unique_ptr<web::PreviewTap> preview;
+    if (wcfg.value("enabled", true)) {
+        preview = std::make_unique<web::PreviewTap>(wcfg.value("preview", json::object()));
+        frame_taps.push_back(preview.get());
+    }
 
     // Use one XNNPACK thread because its threadpool ignores thread pinning and each model has its own pinned thread.
     ExecuTorchRunner::set_threads(1);
@@ -446,7 +474,7 @@ int main(int argc, char **argv) {
             continue;
         }
         auto p = make_pipeline(it.value(),
-                               PipelineDeps{it.key(), threads, slot_of, state, stats, frame_taps, models_dir, &steamvr,
+                               PipelineDeps{it.key(), threads, slot_of, raw_state, stats, frame_taps, models_dir, &steamvr,
                                             &eye_server});
         if (p && p->init())
             pipelines.push_back(std::move(p));
@@ -748,9 +776,12 @@ int main(int argc, char **argv) {
                                            SteamVrSettingsBridge::entries_from_config(cfg));
 
     // Applies a live setting change from any origin, saves it if necessary, and shows the new value elsewhere.
-    enum class Origin { Dashboard, SteamVr, Reload };
+    enum class Origin { Dashboard, SteamVr, Reload, Web };
     auto origin_name = [](Origin o) {
-        return o == Origin::Dashboard ? "the Babble tab" : o == Origin::SteamVr ? "SteamVR Settings" : "config reload";
+        return o == Origin::Dashboard ? "the Babble tab"
+               : o == Origin::SteamVr ? "SteamVR Settings"
+               : o == Origin::Web     ? "the web UI"
+                                      : "config reload";
     };
     const std::set<std::string> unsaved = unsaved_settings(cfg);
     std::string output_error;   // The last rejected entry on the Outputs page, which the page shows.
@@ -847,7 +878,7 @@ int main(int argc, char **argv) {
             std::string err;
             if (save_setting(settings_file, ptr, value, &err))
                 LOG.info("settings: %s = %s from %s (saved to %s)", id.c_str(), value.dump().c_str(),
-                         origin == Origin::Dashboard ? "the Babble tab" : "SteamVR Settings", settings_file.c_str());
+                         origin_name(origin), settings_file.c_str());
             else
                 LOG.error("settings: saving %s failed: %s", id.c_str(), err.c_str());
         }
@@ -864,6 +895,156 @@ int main(int argc, char **argv) {
             apply_setting_unchecked(id, value, origin);
         } catch (const json::exception &e) {
             LOG.warn("settings: ignoring %s = %s: %s", id.c_str(), value.dump().c_str(), e.what());
+        }
+    };
+
+    // The web UI runs on its own threads. Its setting changes wait in a queue for the main loop, and it reads copies of
+    // the settings list and the status that the main loop refreshes.
+    struct WebShared {
+        std::mutex mutex;
+        std::vector<std::pair<std::string, json>> pending;
+        json settings = json::array();
+        json status = json::object();
+    };
+    auto web_shared = std::make_shared<WebShared>();
+    auto refresh_web_settings = [&] {
+        json list = json::array();
+        for (const json &row : section(cfg, "dashboard").value("settings", json::array())) {
+            const std::string id = row.value("id", "");
+            try {
+                const json::json_pointer ptr(id);
+                if (!cfg.contains(ptr))
+                    continue;
+                json item = {{"id", id}, {"label", row.value("label", id)}, {"hint", row.value("hint", "")},
+                             {"unit", row.value("unit", "")}, {"page", row.value("page", "settings")},
+                             {"value", cfg[ptr]}};
+                if (row.contains("options"))
+                    item["options"] = row["options"];
+                if (row.contains("labels"))
+                    item["labels"] = row["labels"];
+                list.push_back(std::move(item));
+            } catch (const json::exception &) {
+            }
+        }
+        for (auto &[out_id, on] : section(cfg, "outputs").items())
+            list.push_back({{"id", "/outputs/" + out_id}, {"label", "Output: " + out_id}, {"page", "outputs"},
+                            {"value", on}});
+        std::lock_guard lock(web_shared->mutex);
+        web_shared->settings = std::move(list);
+    };
+    auto refresh_web_status = [&] {
+        json st = {{"sources", json::object()}, {"pipelines", json::object()}, {"sinks", json::array()}};
+        for (auto &s : sources)
+            st["sources"][s.name] = {{"state", s.src->state_name()},
+                                     {"streaming", s.src->streaming()},
+                                     {"tracking", s.src->tracking()},
+                                     {"camera_fps", s.src->camera_fps()}};
+        for (auto &p : pipelines)
+            st["pipelines"][p->name()] = {{"source", p->source()}, {"processed", p->processed()}};
+        for (auto &k : sinks)
+            st["sinks"].push_back({{"name", k.name}, {"output", k.output}, {"running", k.running}});
+        st["remap_updates"] = remap_stage.updates();
+        std::lock_guard lock(web_shared->mutex);
+        web_shared->status = std::move(st);
+    };
+    oscr::RouterSink *router = nullptr;
+    for (auto &k : sinks)
+        if (auto *r = dynamic_cast<oscr::RouterSink *>(k.sink.get()))
+            router = r;
+    std::unique_ptr<web::WebUi> web_ui;
+    if (preview) {
+        refresh_web_settings();
+        refresh_web_status();
+        web::WebDeps d;
+        d.raw = &raw_state;
+        d.mapped = &state;
+        d.remap = &remap_stage;
+        d.profiles = &remap_profiles;
+        d.router = router;
+        d.monitor = &oscr::monitor();
+        d.preview = preview.get();
+        d.stats = &stats;
+        d.version = BABBLE_VERSION_DISPLAY;
+        d.profile = BABBLE_PROFILE_NAME;
+        d.list_settings = [web_shared] {
+            std::lock_guard lock(web_shared->mutex);
+            return web_shared->settings;
+        };
+        d.apply_setting = [web_shared](const std::string &id, const json &value) {
+            try {
+                (void)json::json_pointer(id);
+            } catch (const json::exception &e) {
+                return std::string("bad id: ") + e.what();
+            }
+            std::lock_guard lock(web_shared->mutex);
+            web_shared->pending.emplace_back(id, value);
+            return std::string();
+        };
+        d.recent_logs = [](size_t n) { return log::recent(n); };
+        d.runtime_status = [web_shared] {
+            std::lock_guard lock(web_shared->mutex);
+            return web_shared->status;
+        };
+        web_ui = std::make_unique<web::WebUi>(web::web_options(wcfg), std::move(d),
+                                              thread_spec(threads, wcfg.value("thread", "web"), "bbl-web"));
+        std::string err;
+        if (web_ui->start(&err)) {
+            LOG.info("web: tuning UI on http://<headset-ip>:%d/", web_ui->port());
+        } else {
+            LOG.error("web: not started: %s", err.c_str());
+            web_ui.reset();
+        }
+    }
+    // The routes and the remap profile that the web UI changes are saved here, a little after the last change.
+    std::vector<oscr::Route> saved_routes = router ? router->routes() : std::vector<oscr::Route>{};
+    remap::Profile saved_profile = remap_stage.profile();
+    uint64_t routes_changed_ns = 0, profile_changed_ns = 0;
+    auto web_tick = [&] {
+        std::vector<std::pair<std::string, json>> pending;
+        {
+            std::lock_guard lock(web_shared->mutex);
+            pending.swap(web_shared->pending);
+        }
+        for (auto &[id, value] : pending)
+            apply_setting(id, value, Origin::Web);
+        if (!web_ui)
+            return;
+        refresh_web_settings();
+        refresh_web_status();
+        const uint64_t now = mono_ns(), settle_ns = 2000000000ull;
+        if (router) {
+            auto routes = router->routes();
+            if (routes != saved_routes) {
+                if (!routes_changed_ns) {
+                    routes_changed_ns = now;
+                } else if (now - routes_changed_ns > settle_ns) {
+                    json arr = json::array();
+                    for (const auto &r : routes)
+                        arr.push_back(oscr::to_json(r));
+                    std::string err;
+                    if (save_setting(settings_file, json::json_pointer("/sinks/router/routes"), arr, &err))
+                        LOG.info("osc router: %zu routes saved", routes.size());
+                    else
+                        LOG.error("osc router: saving routes failed: %s", err.c_str());
+                    cfg["sinks"]["router"]["routes"] = arr;
+                    saved_routes = std::move(routes);
+                    routes_changed_ns = 0;
+                }
+            }
+        }
+        auto profile = remap_stage.profile();
+        if (profile != saved_profile) {
+            if (!profile_changed_ns) {
+                profile_changed_ns = now;
+            } else if (now - profile_changed_ns > settle_ns) {
+                std::string err;
+                if (remap_profiles.save(profile, &err) && remap_profiles.set_active(profile.name))
+                    LOG.info("remap: profile '%s' saved", profile.name.c_str());
+                else
+                    LOG.error("remap: saving profile '%s' failed: %s", profile.name.c_str(), err.c_str());
+                saved_profile = std::move(profile);
+                profile_changed_ns = 0;
+            }
         }
     };
 
@@ -1209,6 +1390,7 @@ int main(int argc, char **argv) {
                 uint64_t ticks;
                 while (read(tfd, &ticks, sizeof(ticks)) > 0) {
                 }
+                web_tick();
             } else if (fd == ShimLink::kFd) {
                 if (!ShimLink::drain()) {
                     exit_reason = "shim link closed (vrserver exited)";
@@ -1582,6 +1764,8 @@ int main(int argc, char **argv) {
             LOG.error("  %s", line.c_str());
         _exit(1);
     }).detach();
+    if (web_ui)
+        web_ui->stop();
     dashboard->stop();
     capture_server.close();
     for (auto &s : sources)
@@ -1590,6 +1774,7 @@ int main(int argc, char **argv) {
     // Stop the consumers first so that nothing holds frames when the sources stop.
     for (auto &p : pipelines)
         p->stop();
+    remap_stage.stop();
     for (auto &k : sinks)
         k.sink->stop();
     for (auto &s : sources)

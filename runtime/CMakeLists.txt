@@ -93,6 +93,14 @@ add_library(babble_core STATIC
     src/ui/dashboard.cpp
     src/ui/vk_uploader.cpp
 )
+# The remap stage, the OSC router and the tuning web UI, with the web UI's files embedded into the binary.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_web.cmake)
+babble_embed_web(${CMAKE_CURRENT_SOURCE_DIR}/web ${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.cpp)
+foreach(mod remap osc_router web)
+    file(GLOB mod_src CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${mod}/*.cpp)
+    target_sources(babble_core PRIVATE ${mod_src})
+endforeach()
+target_sources(babble_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.cpp)
 if(BABBLE_FRUNK_MOUTH)
     # Add the code for the stereo mouth cameras of the Frame, which only dev builds use.
     target_sources(babble_core PRIVATE
@@ -194,6 +202,9 @@ if(BABBLE_TESTS)
         tests/test_sha256.cpp
         tests/test_capture_apps.cpp
         tests/test_runtime_updater.cpp
+        tests/test_remap.cpp
+        tests/test_osc_router.cpp
+        tests/test_web.cpp
     )
     if(BABBLE_FRUNK_MOUTH)
         target_sources(babble_tests PRIVATE tests/test_stereo_pairer.cpp)
