@@ -8,17 +8,19 @@
 //   GET  /api/info                 version, profile, signal counts, uptime, which features exist
 //   GET  /api/values               the latest raw + mapped values and traces (RemapStage::Debug)
 //   GET  /api/stream?hz=30         Server-Sent Events with the same data as /api/values, at most `hz` per second
-//   GET  /api/remap                the active profile
+//   GET  /api/remap                {"profile": the active profile, "schema": param_schema(), "calibrating": bool}
 //   PUT  /api/remap                replace the active profile (body: Profile JSON)
+//   GET  /api/remap/default?target=X   default_for(X) as JSON (for "reset to default" and new maps)
 //   PUT  /api/remap/param          set one ParamMap (body: ParamMap JSON)
 //   DELETE /api/remap/param?target=X
 //   POST /api/remap/bypass         {"on": bool}
 //   POST /api/remap/preview        {"param": ParamMap, "n": 64} -> the transfer curve [[x, y], ...] for the UI
 //   GET  /api/remap/profiles       {"active": name, "profiles": [names]}
 //   POST /api/remap/profiles       {"action": "save"|"load"|"delete"|"duplicate", "name": ..., "as": ...}
-//   POST /api/remap/calibrate      {"action": "begin"|"end"|"cancel", "targets": [...]} -> calibration results
+//   POST /api/remap/calibrate      {"action": "begin"|"end"|"cancel"|"status", "targets": [...]} -> calibration results
+//   GET  /api/remap/calibrate      the same as the "status" action
 //   GET  /api/osc/layouts          built-in layouts and their mappings per group
-//   GET  /api/osc/routes           routes + status
+//   GET  /api/osc/routes           {"routes", "status", "schema": route_schema()}
 //   PUT  /api/osc/routes           replace all routes (body: [Route])
 //   GET  /api/osc/monitor          sent / received entries and recent messages
 //   POST /api/osc/monitor          {"action": "clear"} | {"action": "listen"|"unlisten", "port": n}
@@ -30,6 +32,14 @@
 //   GET  /api/logs?n=200           recent log lines, if the runtime gives a log source
 //   GET  /api/settings             a list of live settings (id, label, value, options) from the runtime
 //   POST /api/settings             {"id": "/pipelines/eye/combine_widen", "value": ...} -> applies a live setting
+//
+// Errors are JSON {"error": "..."}: 404 for an unknown endpoint, 503 when the runtime did not give the dependency
+// (the UI then hides the feature), 400 for a bad body, 401 for a missing or wrong token. Static files need no token.
+//
+// The values format (/api/values and each /api/stream event) uses parallel arrays to stay small at 30 Hz:
+//   {"seq", "t_ns", "names": [...], "raw": [...], "mapped": [...], "has_map": [0|1...], "trace": [[8 floats]...],
+//    "calibrating": bool}
+// The stream sends "names" only in the first event and when the list changes; the other events omit it.
 
 #include "core/threading.h"
 #include "sink/sink.h"
@@ -63,7 +73,9 @@ namespace babble::web {
 
 // A frame tap that keeps the newest frame of each camera view and encodes JPEGs on demand (at most preview_fps per
 // view). Views: "face" (the USB tracker, or "face_l"/"face_r" for a stereo mouth pair), "eye_l", "eye_r".
-// offer_frames() only copies a pointer, so it never blocks a pipeline thread.
+// offer_frames() copies the pixels (cropped and scaled down to max_size) only while a viewer asked for the view in
+// the last 3 s and at most fps times per second, and never keeps a frame buffer, so a pipeline thread only pays a
+// small memcpy now and then and the frame pools never run short.
 class PreviewTap : public ISink {
 public:
     explicit PreviewTap(const nlohmann::json &cfg);   // {"fps": 15, "quality": 75, "max_size": 400}
