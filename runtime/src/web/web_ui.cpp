@@ -149,7 +149,9 @@ json entry_json(const oscr::Monitor::Entry &e, uint64_t now) {
 json calib_json(const std::vector<remap::Engine::CalibrationResult> &res, bool calibrating) {
     json list = json::array();
     for (const auto &c : res)
-        list.push_back({{"target", c.target}, {"min", r4(c.min)}, {"max", r4(c.max)}, {"samples", c.samples}});
+        list.push_back({{"target", c.target}, {"min", r4(c.min)}, {"max", r4(c.max)}, {"samples", c.samples},
+                        {"p5", r4(c.p5)}, {"p20", r4(c.p20)}, {"p50", r4(c.p50)}, {"p80", r4(c.p80)},
+                        {"p95", r4(c.p95)}});
     return {{"calibrating", calibrating}, {"results", list}};
 }
 
@@ -572,6 +574,9 @@ bool WebUi::Impl::api_remap(Conn &c, const Request &r, const json &body) {
         if (get) {
             json j = {{"profile", remap::to_json(rs.profile())},
                       {"schema", remap::param_schema()},
+                      {"eye_link_schema", remap::eye_link_schema()},
+                      {"eye_link_default", remap::to_json(remap::EyeLink{})},
+                      {"eye_link_recommended", remap::to_json(remap::recommended_eye_link())},
                       {"calibrating", rs.calibrating()}};
             if (deps.profiles)
                 j["active"] = deps.profiles->active();
@@ -608,6 +613,20 @@ bool WebUi::Impl::api_remap(Conn &c, const Request &r, const json &body) {
             return reply_json(c, r, removed ? 200 : 404, {{"ok", removed}});
         }
         return method_not_allowed();
+    }
+    if (p == "/api/remap/eye_link") {
+        if (get)
+            return reply_json(c, r, 200, remap::to_json(rs.profile().eye_link));
+        if (r.method != "PUT" && r.method != "POST")
+            return method_not_allowed();
+        std::string err;
+        auto link = remap::eye_link_from_json(body, &err);
+        if (!link)
+            return bad(err.empty() ? "bad eye link" : err);
+        remap::Profile prof = rs.profile();
+        prof.eye_link = *link;
+        rs.set_profile(std::move(prof));
+        return reply_json(c, r, 200, {{"ok", true}, {"eye_link", remap::to_json(*link)}});
     }
     if (p == "/api/remap/bypass") {
         if (r.method != "POST")

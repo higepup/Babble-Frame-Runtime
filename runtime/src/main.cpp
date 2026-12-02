@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <ctime>
 #include <algorithm>
 #include <chrono>
@@ -451,13 +452,11 @@ int main(int argc, char **argv) {
             frame_taps.push_back(sink.get());
         sinks.push_back({it.key(), std::move(sink), it.value().value("output", "")});
     }
-    // The web UI's camera preview is a frame tap, so it must exist before the pipelines.
+    // The web UI's camera preview is a frame tap, so it must exist before the pipelines. It always exists, so the web
+    // UI can be turned on later; while nobody watches a preview it only checks a time stamp per frame.
     const json wcfg = cfg.value("web", json::object());
-    std::unique_ptr<web::PreviewTap> preview;
-    if (wcfg.value("enabled", true)) {
-        preview = std::make_unique<web::PreviewTap>(wcfg.value("preview", json::object()));
-        frame_taps.push_back(preview.get());
-    }
+    auto preview = std::make_unique<web::PreviewTap>(wcfg.value("preview", json::object()));
+    frame_taps.push_back(preview.get());
 
     // Use one XNNPACK thread because its threadpool ignores thread pinning and each model has its own pinned thread.
     ExecuTorchRunner::set_threads(1);
@@ -785,6 +784,7 @@ int main(int argc, char **argv) {
     };
     const std::set<std::string> unsaved = unsaved_settings(cfg);
     std::string output_error;   // The last rejected entry on the Outputs page, which the page shows.
+    std::function<void(bool)> set_web;   // Starts or stops the web UI; set below, once the web UI parts exist.
     auto apply_setting_unchecked = [&](const std::string &id, const json &value, Origin origin) {
         const json::json_pointer ptr(id);
         if (cfg.contains(ptr) && cfg[ptr] == value)
@@ -860,6 +860,10 @@ int main(int argc, char **argv) {
         }
         if (id == "/dashboard/enabled" && value.is_boolean()) {
             set_dashboard(value.get<bool>());
+            applied = true;
+        }
+        if (id == "/web/enabled" && value.is_boolean() && set_web) {
+            set_web(value.get<bool>());
             applied = true;
         }
         if (!applied) {
@@ -951,8 +955,19 @@ int main(int argc, char **argv) {
     for (auto &k : sinks)
         if (auto *r = dynamic_cast<oscr::RouterSink *>(k.sink.get()))
             router = r;
+    // The web UI can be started and stopped at any time (setting /web/enabled). The remapping and the OSC routes do
+    // not depend on it: they keep running with the saved profile and routes while it is off.
     std::unique_ptr<web::WebUi> web_ui;
-    if (preview) {
+    auto stop_web = [&] {
+        if (!web_ui)
+            return;
+        web_ui->stop();
+        web_ui.reset();
+        LOG.info("web: tuning UI stopped (remapping and OSC routes keep running)");
+    };
+    auto start_web = [&] {
+        if (web_ui)
+            return;
         refresh_web_settings();
         refresh_web_status();
         web::WebDeps d;
@@ -985,7 +1000,7 @@ int main(int argc, char **argv) {
             std::lock_guard lock(web_shared->mutex);
             return web_shared->status;
         };
-        web_ui = std::make_unique<web::WebUi>(web::web_options(wcfg), std::move(d),
+        web_ui = std::make_unique<web::WebUi>(web::web_options(cfg.value("web", json::object())), std::move(d),
                                               thread_spec(threads, wcfg.value("thread", "web"), "bbl-web"));
         std::string err;
         if (web_ui->start(&err)) {
@@ -994,7 +1009,12 @@ int main(int argc, char **argv) {
             LOG.error("web: not started: %s", err.c_str());
             web_ui.reset();
         }
-    }
+    };
+    set_web = [&](bool on) { on ? start_web() : stop_web(); };
+    if (wcfg.value("enabled", true))
+        start_web();
+    else
+        LOG.info("web: tuning UI off (web.enabled); remapping and OSC routes run without it");
     // The routes and the remap profile that the web UI changes are saved here, a little after the last change.
     std::vector<oscr::Route> saved_routes = router ? router->routes() : std::vector<oscr::Route>{};
     remap::Profile saved_profile = remap_stage.profile();
@@ -1007,10 +1027,11 @@ int main(int argc, char **argv) {
         }
         for (auto &[id, value] : pending)
             apply_setting(id, value, Origin::Web);
-        if (!web_ui)
-            return;
-        refresh_web_settings();
-        refresh_web_status();
+        if (web_ui) {
+            refresh_web_settings();
+            refresh_web_status();
+        }
+        // The saves below also run after the web UI was turned off, so its last changes are not lost.
         const uint64_t now = mono_ns(), settle_ns = 2000000000ull;
         if (router) {
             auto routes = router->routes();
@@ -1370,7 +1391,7 @@ int main(int argc, char **argv) {
                                 }
                             for (const char *id :
                                  {"/pipelines/eye/openness_source", "/pipelines/gaze/gaze_source",
-                                  "/pipelines/gaze/smoothing", "/dashboard/enabled",
+                                  "/pipelines/gaze/smoothing", "/dashboard/enabled", "/web/enabled",
                                   "/mouth_source", "/pc_address"}) {
                                 const json::json_pointer ptr(id);
                                 if (fresh.contains(ptr))

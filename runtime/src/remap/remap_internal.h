@@ -16,4 +16,7 @@ bool validate(const ParamMap &p, std::string *error);
 
 inline bool is_internal(const std::string &name) { return !name.empty() && name[0] == '_'; }
 
+// shape() with the input range given separately, so auto_calibrate does not copy the ParamMap.
+float shape_range(const ParamMap &p, float in_min, float in_max, float source_value, Trace *trace);
+
 }

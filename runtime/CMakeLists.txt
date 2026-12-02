@@ -203,6 +203,7 @@ if(BABBLE_TESTS)
         tests/test_capture_apps.cpp
         tests/test_runtime_updater.cpp
         tests/test_remap.cpp
+        tests/test_remap_plan.cpp
         tests/test_osc_router.cpp
         tests/test_web.cpp
     )

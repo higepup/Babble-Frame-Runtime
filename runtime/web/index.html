@@ -88,6 +88,35 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
     </div>
     <div id="calib-results" class="tablewrap hidden" style="margin-top:8px;max-height:200px"></div>
   </div>
+  <div class="panel" id="eye-panel">
+    <h2>Eyes <span class="spacer"></span>
+      <button id="eyelink-reco" title="Lid sync with blink coupling, linked widen and squint, linked gaze with vergence, closed eye follows">Use recommended link</button>
+      <button id="eyelink-off" title="Each eye on its own (no linking)">Independent</button>
+    </h2>
+    <div class="grid2">
+      <div>
+        <h3>Eye link</h3>
+        <p class="muted" style="margin:0 0 6px">Runs after each signal's mapping and keeps the two eyes consistent: small left/right differences are averaged away, winks still pass.</p>
+        <div id="eyelink-form"></div>
+      </div>
+      <div>
+        <h3>Guided eye calibration</h3>
+        <p class="muted" style="margin:0 0 6px">Measures each eye on its own: neutral, closed, wide, squint and the four gaze directions. Steps are spoken aloud, so you can follow them in the headset. It records the raw values; nothing changes until you apply.</p>
+        <div class="row">
+          <button id="ecal-start" class="primary">Start</button>
+          <button id="ecal-stop" disabled>Stop</button>
+          <label class="check"><input type="checkbox" id="ecal-voice" checked> spoken steps</label>
+          <span id="ecal-state" class="muted"></span>
+        </div>
+        <ol id="ecal-steps" class="ecal-steps"></ol>
+        <div id="ecal-result" class="tablewrap hidden" style="max-height:320px"></div>
+        <div class="row" style="margin-top:6px">
+          <button id="ecal-apply" class="primary" disabled>Apply to profile</button>
+          <label class="check"><input type="checkbox" id="ecal-link" checked> also use the recommended eye link</label>
+        </div>
+      </div>
+    </div>
+  </div>
   <div class="remap-layout">
     <div class="panel">
       <div class="row nowrap" style="margin-bottom:6px">

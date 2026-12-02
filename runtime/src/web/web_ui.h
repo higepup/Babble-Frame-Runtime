@@ -8,12 +8,14 @@
 //   GET  /api/info                 version, profile, signal counts, uptime, which features exist
 //   GET  /api/values               the latest raw + mapped values and traces (RemapStage::Debug)
 //   GET  /api/stream?hz=30         Server-Sent Events with the same data as /api/values, at most `hz` per second
-//   GET  /api/remap                {"profile": the active profile, "schema": param_schema(), "calibrating": bool}
+//   GET  /api/remap                {"profile": the active profile, "schema": param_schema(), "eye_link_schema",
+//                                  "eye_link_default", "eye_link_recommended", "calibrating": bool}
 //   PUT  /api/remap                replace the active profile (body: Profile JSON)
 //   GET  /api/remap/default?target=X   default_for(X) as JSON (for "reset to default" and new maps)
 //   PUT  /api/remap/param          set one ParamMap (body: ParamMap JSON)
 //   DELETE /api/remap/param?target=X
 //   POST /api/remap/bypass         {"on": bool}
+//   GET/PUT /api/remap/eye_link    the profile's EyeLink (left/right linking of lids, widen, squint and gaze)
 //   POST /api/remap/preview        {"param": ParamMap, "n": 64} -> the transfer curve [[x, y], ...] for the UI
 //   GET  /api/remap/profiles       {"active": name, "profiles": [names]}
 //   POST /api/remap/profiles       {"action": "save"|"load"|"delete"|"duplicate", "name": ..., "as": ...}

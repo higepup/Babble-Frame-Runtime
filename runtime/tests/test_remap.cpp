@@ -254,9 +254,7 @@ TEST_CASE("remap combine modes") {
 
     // In the engine: a mapped raw signal combined with a second source.
     ParamMap p = pm("LeftEyeLid");
-    p.source_b = "RightEyeLid";
-    p.combine = Combine::Average;
-    p.combine_weight = 0.25f;
+    p.combines = {CombineStep{Combine::Average, "RightEyeLid", 1.0f, 0.25f}};
     Engine e = engine_with(p);
     std::vector<Engine::Output> out;
     e.process(snap({{"LeftEyeLid", 0.2f}, {"RightEyeLid", 1.0f}}), 0, out);
@@ -273,8 +271,7 @@ TEST_CASE("remap engine passes through, hides, and makes virtual outputs") {
     prof.params.push_back(jaw);
     ParamMap virt = pm("mouthOpenMax");
     virt.source = "jawOpen";
-    virt.source_b = "mouthFunnel";
-    virt.combine = Combine::Max;
+    virt.combines = {CombineStep{Combine::Max, "mouthFunnel"}};
     prof.params.push_back(virt);
     ParamMap missing = pm("ghost");
     missing.source = "notASignal";
@@ -478,9 +475,10 @@ TEST_CASE("remap auto calibration widens the input range") {
 TEST_CASE("remap ParamMap and Profile JSON round trip") {
     ParamMap p = pm("RightEyeX");
     p.source = "LeftEyeX";
-    p.source_b = "RightEyeX";
-    p.combine = Combine::Average;
-    p.combine_weight = 0.3f;
+    p.combines = {CombineStep{Combine::Average, "RightEyeX", 1.0f, 0.3f},
+                  CombineStep{Combine::Subtract, "LeftEyeY", -0.5f, 0.5f}};
+    p.use_center = true;
+    p.in_center = 0.1f;
     p.enabled = false;
     p.mute = true;
     p.mute_value = -0.5f;
@@ -571,6 +569,22 @@ TEST_CASE("remap JSON rejects bad values") {
     bad(json{{"target", "jawOpen"}, {"source", 3}});
     CHECK(bad(json{{"target", "jawOpen"}, {"curve", "wobbly"}}).find("curve") != std::string::npos);
     bad(json{{"target", "jawOpen"}, {"combine", "xor"}});
+    bad(json{{"target", "jawOpen"}, {"combines", 3}});
+    bad(json{{"target", "jawOpen"}, {"combines", {{{"op", "xor"}, {"source", "a"}}}}});
+    CHECK(bad(json{{"target", "jawOpen"}, {"combines", {{{"op", "max"}}}}}).find("combines[0].source") !=
+          std::string::npos);
+    bad(json{{"target", "jawOpen"}, {"combines", {{{"op", "none"}, {"source", "a"}}}}});
+    bad(json{{"target", "jawOpen"}, {"combines", {{{"op", "average"}, {"source", "a"}, {"weight", 2}}}}});
+    bad(json{{"target", "jawOpen"}, {"combines", {{{"op", "add"}, {"source", "a"}, {"scale", 50}}}}});
+    {
+        json many = json::array();
+        for (int i = 0; i < 9; i++)
+            many.push_back({{"op", "max"}, {"source", "a"}});
+        bad(json{{"target", "jawOpen"}, {"combines", many}});
+    }
+    CHECK_FALSE(profile_from_json(json{{"eye_link", {{"lid", "glue"}}}}));
+    CHECK_FALSE(profile_from_json(json{{"eye_link", {{"vergence_max", 3}}}}));
+    CHECK_FALSE(profile_from_json(json{{"eye_link", 1}}));
     bad(json{{"target", "jawOpen"}, {"smoothing", 1}});
     bad(json{{"target", "jawOpen"}, {"ema_alpha", 1.5}});
     bad(json{{"target", "jawOpen"}, {"deadzone", -0.1}});
@@ -613,7 +627,8 @@ TEST_CASE("remap param schema covers every ParamMap JSON key") {
         CHECK(size_t(g - groups.begin()) >= last_group);   // Grouped in display order.
         last_group = size_t(g - groups.begin());
         const std::string kind = e.at("kind");
-        const std::set<std::string> kinds = {"number", "bool", "choice", "signal", "points", "one_euro"};
+        const std::set<std::string> kinds = {"number", "bool", "choice", "signal", "points", "one_euro",
+                                             "combine_list"};
         CHECK(kinds.count(kind) == 1);
         if (kind == "number") {
             CHECK(e.at("min").get<double>() < e.at("max").get<double>());
@@ -638,9 +653,9 @@ TEST_CASE("remap param schema covers every ParamMap JSON key") {
         if (e.at("key") == "curve")
             for (const auto &o : e.at("options"))
                 CHECK(curve_from_string(o.get<std::string>()));
-        if (e.at("key") == "combine")
+        if (e.at("key") == "combines")
             for (const auto &o : e.at("options"))
-                CHECK(combine_from_string(o.get<std::string>()));
+                CHECK(combine_from_string(o.get<std::string>()).value_or(Combine::None) != Combine::None);
         if (e.at("key") == "smoothing")
             for (const auto &o : e.at("options"))
                 CHECK(smoothing_from_string(o.get<std::string>()));
@@ -747,6 +762,9 @@ TEST_CASE("remap RemapStage maps raw updates into the mapped state") {
         return stage.debug().seq >= seq && value("LeftEyeLid").t_ns == t;
     };
 
+    CHECK_FALSE(stage.debug_active());
+    CHECK(stage.debug().outputs.empty());   // Asking turns the debug data on for the next updates.
+    CHECK(stage.debug_active());
     REQUIRE(push(0.2f, 0.25f, 1000));
     CHECK(stage.updates() >= 1);
     CHECK(value("jawOpen").value == Approx(0.4f));
