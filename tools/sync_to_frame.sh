@@ -11,7 +11,7 @@
 #              build-<profile>-tests, so the dev build dirs stay as they are
 #
 # The source lands in ~/babble-frame-runtime/src on the headset, next to the
-# build directories (see docs/building.md). Before copying, the current commit
+# build directories (see the Building page of the wiki). Before copying, the current commit
 # is written to .babble-rev, because the copy has no .git and dev builds show
 # their commit in the version ("V0.1 Alpha (dev 1e20047)").
 #
