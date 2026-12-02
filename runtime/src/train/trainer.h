@@ -134,7 +134,7 @@ struct TrainerDeps {
     std::filesystem::path script;            // train_face.py
     std::string python;                      // The Python with torch; "" = not configured.
     std::filesystem::path models_dir;        // Where a trained CNN is copied for the custom-model mode.
-    bool speak = true;                       // Speak the prompts with spd-say on the headset, if it is there.
+    bool speak = true;                       // Play audio cues for the phases on the headset (pw-play).
 };
 
 // The recorder and the trainers. Frames come in on the pipeline threads (offer_frames); the main loop calls tick()
