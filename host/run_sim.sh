@@ -6,4 +6,4 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd -W 2>/dev/null || pwd)"
 MSYS_NO_PATHCONV=1 docker run --rm -it -p 8099:8099 -p 9001:9001/udp -v "$ROOT:/src" -w /src babble-host \
-    ./build-host/babble_sim --static-dir runtime/web "$@"
+    ./build-host/babble_sim --bind 0.0.0.0 --static-dir runtime/web "$@"   # 0.0.0.0: Docker publishes the port

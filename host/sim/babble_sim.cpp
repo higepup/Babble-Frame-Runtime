@@ -1,7 +1,7 @@
 // Host simulator: fake eye and face tracking values and camera frames, run through the remap stage, the OSC router
 // and the tuning web UI, so the UI can be developed and tried on a PC.
 //
-//   babble_sim [--port 8099] [--bind 0.0.0.0] [--static-dir runtime/web] [--config-dir DIR] [--osc-host 127.0.0.1]
+//   babble_sim [--port 8099] [--bind 127.0.0.1] [--static-dir runtime/web] [--config-dir DIR] [--osc-host 127.0.0.1]
 //              [--token T] [--listen 9001]
 #include "core/clock.h"
 #include "core/log.h"

@@ -133,7 +133,7 @@ struct WebDeps {
 };
 
 struct WebOptions {
-    std::string bind = "0.0.0.0";
+    std::string bind = "127.0.0.1";   // Only the headset itself (use an SSH tunnel); "0.0.0.0" = every network.
     int port = 8099;
     std::string token;            // "" = no token.
     int max_clients = 16;

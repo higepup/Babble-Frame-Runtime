@@ -36,8 +36,8 @@ tunnel. The setting is `web.bind` in `~/.config/babble-frame-runtime/config.json
 {"web": {"bind": "127.0.0.1"}}
 ```
 
-`127.0.0.1` (recommended) accepts only connections through the tunnel. `0.0.0.0` (the built-in default) accepts
-any device on the network; if you use that, also set `"token"` to a long random string and open
+`127.0.0.1` (the default) accepts only connections through the tunnel. `0.0.0.0` accepts any device on the
+network; if you set that, also set `"token"` to a long random string and open
 `http://<headset-ip>:8099/?token=<token>`. The connection is plain HTTP either way, so the tunnel is the safer
 choice.
 
