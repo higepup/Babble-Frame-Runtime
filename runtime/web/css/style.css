@@ -248,3 +248,12 @@ pre.box { background: var(--input); border: 1px solid var(--line); border-radius
     .grid2, .grid3, .sig-cols { grid-template-columns: 1fr; }
     .sig { grid-template-columns: 110px 1fr 70px; }
 }
+
+/* Guided eye calibration */
+.ecal-steps { margin: 8px 0; padding-left: 22px; }
+.ecal-steps li { padding: 2px 0; color: var(--muted); }
+.ecal-steps li.now { color: var(--text); font-weight: 600; }
+.ecal-steps li.done { color: var(--good); }
+.ecal-steps li.failed { color: var(--bad); }
+.ecal-steps li .t { font-variant-numeric: tabular-nums; margin-left: 6px; }
+td.skip { color: var(--warn); }

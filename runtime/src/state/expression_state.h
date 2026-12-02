@@ -36,6 +36,10 @@ public:
     void snapshot(Snapshot &out) const;
     // Writes the current value for ids[i] to out[i] and returns the sequence number of the values.
     uint64_t read(std::span<const SignalId> ids, Signal *out) const;
+    // Copies every value (indexed by id) without the names and returns the sequence number. A cheap read for a
+    // consumer that keeps the names and calls names() only when count() grows.
+    uint64_t values(std::vector<Signal> &out) const;
+    std::vector<std::string> names() const;
     size_t count() const;                 // The number of registered signals, with ids from 0 to count-1.
     std::string name(SignalId id) const;  // Returns "" for an unknown id.
 

@@ -473,6 +473,12 @@
         "persist": false,
         "label": "Camera Stream",
         "hint": "Stream camera frames on TCP 9099 for diagnostics. Turns off after a restart."
+      },
+      {
+        "id": "/web/enabled",
+        "page": "diagnostics",
+        "label": "Tuning Web UI",
+        "hint": "The browser UI on port 8099 for remapping, OSC routes and debugging. Off saves a little CPU; your remapping and OSC routes keep working."
       }
     ]
   }

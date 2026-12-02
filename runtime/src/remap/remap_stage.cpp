@@ -34,38 +34,77 @@ void RemapStage::stop() {
         thread_.join();
 }
 
+namespace {
+
+uint64_t steady_ns() {
+    return uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+// How long the debug data stays on after the last debug() call.
+constexpr uint64_t kDebugHoldNs = 3'000'000'000ull;
+
+}
+
 void RemapStage::run() {
-    ExpressionState::Snapshot snap;
-    std::vector<Engine::Output> outputs;
+    std::vector<Signal> raw;
+    std::vector<std::string> raw_names;
+    std::vector<SignalId> out_ids;      // The mapped id of each plan output.
+    std::vector<Signal> mapped;
     std::vector<std::pair<SignalId, Signal>> values;
     uint64_t seq = 0;
     while (!stop_) {
         const uint64_t now_seq = raw_.wait_update(seq, std::chrono::milliseconds(50));
         if (now_seq == seq || stop_)
             continue;
-        raw_.snapshot(snap);
-        seq = snap.seq;
-        const uint64_t now_ns =
-            uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                         std::chrono::steady_clock::now().time_since_epoch())
-                         .count());
-        values.clear();
+        seq = raw_.values(raw);
+        const uint64_t now_ns = steady_ns();
+        const bool want_debug = now_ns - debug_wanted_ns_.load(std::memory_order_relaxed) < kDebugHoldNs;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            engine_.process(snap, now_ns, outputs);
-            for (const auto &o : outputs) {
-                auto it = mapped_ids_.find(o.name);
-                if (it == mapped_ids_.end())
-                    it = mapped_ids_.emplace(o.name, mapped_.add_signal(o.name)).first;
-                values.emplace_back(it->second, o.mapped);
+            if (engine_.needs_compile(raw.size())) {
+                // The raw list only grows, so the names are read again only when it grew.
+                if (raw_names.size() != raw.size())
+                    raw_names = raw_.names();
+                raw_names.resize(std::min(raw_names.size(), raw.size()));
+                engine_.compile(raw_names);
+                const size_t n = engine_.output_count();
+                out_ids.resize(n);
+                names_.resize(n);
+                has_map_.resize(n);
+                for (size_t i = 0; i < n; i++) {
+                    names_[i] = engine_.output_name(i);
+                    has_map_[i] = engine_.output_has_map(i);
+                    out_ids[i] = mapped_.add_signal(names_[i]);   // Returns the existing id for a known name.
+                }
+                values.resize(n);
+                debug_valid_ = false;
             }
-            debug_.seq = snap.seq;
-            debug_.t_ns = now_ns;
-            debug_.outputs = outputs;
+            const size_t n = engine_.output_count();
+            mapped.resize(n);
+            if (want_debug) {
+                source_.resize(n);
+                mapped_v_.resize(n);
+                traces_.resize(n);
+                engine_.run(raw.data(), raw.size(), now_ns, mapped.data(), source_.data(), traces_.data());
+                std::copy(mapped.begin(), mapped.end(), mapped_v_.begin());
+                debug_seq_ = seq;
+                debug_t_ns_ = now_ns;
+                debug_valid_ = true;
+            } else {
+                engine_.run(raw.data(), raw.size(), now_ns, mapped.data());
+            }
+            for (size_t i = 0; i < n; i++)
+                values[i] = {out_ids[i], mapped[i]};
         }
         mapped_.update(values);
         updates_++;
     }
+}
+
+bool RemapStage::debug_active() const {
+    return steady_ns() - debug_wanted_ns_.load(std::memory_order_relaxed) < kDebugHoldNs;
 }
 
 void RemapStage::set_profile(Profile p) {
@@ -132,8 +171,17 @@ bool RemapStage::calibrating() const {
 }
 
 RemapStage::Debug RemapStage::debug() const {
+    debug_wanted_ns_.store(steady_ns(), std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex_);
-    return debug_;
+    Debug d;
+    if (!debug_valid_)
+        return d;
+    d.seq = debug_seq_;
+    d.t_ns = debug_t_ns_;
+    d.outputs.reserve(names_.size());
+    for (size_t i = 0; i < names_.size() && i < source_.size(); i++)
+        d.outputs.push_back(Engine::Output{names_[i], source_[i], mapped_v_[i], traces_[i], has_map_[i] != 0});
+    return d;
 }
 
 // ProfileStore -------------------------------------------------------------------------------------------------------

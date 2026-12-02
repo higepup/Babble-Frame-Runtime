@@ -30,6 +30,17 @@ uint64_t ExpressionState::read(std::span<const SignalId> ids, Signal *out) const
     return seq_;
 }
 
+uint64_t ExpressionState::values(std::vector<Signal> &out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out.assign(signals_.begin(), signals_.end());
+    return seq_;
+}
+
+std::vector<std::string> ExpressionState::names() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return names_;
+}
+
 size_t ExpressionState::count() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return names_.size();

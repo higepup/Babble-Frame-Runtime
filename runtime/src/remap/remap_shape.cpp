@@ -1,6 +1,7 @@
 // The stateless mapping steps (1 to 7) and the combine modes.
 
 #include "remap/remap.h"
+#include "remap/remap_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,8 +13,24 @@ namespace {
 
 constexpr float kEps = 1e-6f;
 
+// Interpolates through (0, 0), the points and (1, 1) without copying; the points must be sorted by x and in 0..1.
+float points_curve_sorted(const std::vector<std::pair<float, float>> &pts, float v) {
+    float x0 = 0, y0 = 0;
+    for (const auto &[x1, y1] : pts) {
+        if (v <= x1)
+            return x1 - x0 < kEps ? y1 : y0 + (y1 - y0) * (v - x0) / (x1 - x0);
+        x0 = x1;
+        y0 = y1;
+    }
+    return 1.0f - x0 < kEps ? 1.0f : y0 + (1.0f - y0) * (v - x0) / (1.0f - x0);
+}
+
 float points_curve(const std::vector<std::pair<float, float>> &pts, float v) {
-    // The points are sorted by x on load; sort a copy here as well since the UI may pass them in any order.
+    // The points are sorted by x on load, so the usual case needs no copy (this runs for every update).
+    const bool ordered = std::is_sorted(pts.begin(), pts.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    if (ordered && (pts.empty() || (pts.front().first > 0 && pts.back().first < 1)))
+        return points_curve_sorted(pts, v);
+    // The UI may pass them in any order, or with points at x = 0 or 1: sort a copy.
     std::vector<std::pair<float, float>> p;
     p.reserve(pts.size() + 2);
     for (const auto &pt : pts)
@@ -94,7 +111,9 @@ float combine(Combine c, float a, float b, float weight) {
     return a;
 }
 
-float shape(const ParamMap &p, float source_value, Trace *trace) {
+namespace detail {
+
+float shape_range(const ParamMap &p, float in_min, float in_max, float source_value, Trace *trace) {
     Trace t;
     t.source = source_value;
     const auto done = [&](float v) {
@@ -114,8 +133,18 @@ float shape(const ParamMap &p, float source_value, Trace *trace) {
     }
 
     // 2. normalize
-    const float span = p.in_max - p.in_min;
-    float v = std::fabs(span) < kEps ? (source_value >= p.in_max ? 1.0f : 0.0f) : (source_value - p.in_min) / span;
+    const float span = in_max - in_min;
+    float v;
+    if (p.use_center) {
+        // Each side of the centre has its own span: in_min -> 0, in_center -> 0.5, in_max -> 1.
+        const float c = p.in_center;
+        const bool upper = (source_value - c) * (in_max - c) >= 0;
+        const float side = upper ? in_max - c : c - in_min;
+        const float d = upper ? source_value - c : c - source_value;
+        v = std::fabs(side) < kEps ? 0.5f : 0.5f + (upper ? 0.5f : -0.5f) * d / side;
+    } else {
+        v = std::fabs(span) < kEps ? (source_value >= in_max ? 1.0f : 0.0f) : (source_value - in_min) / span;
+    }
     if (p.clamp_input)
         v = std::clamp(v, 0.0f, 1.0f);
     t.normalized = v;
@@ -156,6 +185,12 @@ float shape(const ParamMap &p, float source_value, Trace *trace) {
         v = std::clamp(v, std::min(p.out_min, p.out_max), std::max(p.out_min, p.out_max));
     t.output = v;
     return done(v);
+}
+
+}
+
+float shape(const ParamMap &p, float source_value, Trace *trace) {
+    return detail::shape_range(p, p.in_min, p.in_max, source_value, trace);
 }
 
 }

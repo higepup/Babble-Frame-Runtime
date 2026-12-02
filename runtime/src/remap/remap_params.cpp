@@ -113,6 +113,59 @@ std::optional<Smoothing> smoothing_from_string(const std::string &s) {
     return std::nullopt;
 }
 
+namespace {
+struct LidLinkName {
+    LidLink l;
+    const char *name, *label;
+};
+constexpr LidLinkName kLidLinks[] = {
+    {LidLink::Independent, "independent", "Independent"},
+    {LidLink::Sync, "sync", "Sync (winks pass)"},
+    {LidLink::Average, "average", "Average"},
+};
+struct GazeLinkName {
+    GazeLink g;
+    const char *name, *label;
+};
+constexpr GazeLinkName kGazeLinks[] = {
+    {GazeLink::Independent, "independent", "Independent"},
+    {GazeLink::Vergence, "vergence", "Linked with vergence"},
+    {GazeLink::Cyclopean, "cyclopean", "Linked (same direction)"},
+    {GazeLink::DominantLeft, "dominant_left", "Follow left eye"},
+    {GazeLink::DominantRight, "dominant_right", "Follow right eye"},
+};
+}
+
+const char *to_string(LidLink l) {
+    for (const auto &e : kLidLinks)
+        if (e.l == l)
+            return e.name;
+    return "independent";
+}
+
+const char *to_string(GazeLink g) {
+    for (const auto &e : kGazeLinks)
+        if (e.g == g)
+            return e.name;
+    return "independent";
+}
+
+std::optional<LidLink> lid_link_from_string(const std::string &s) {
+    const std::string f = fold(s);
+    for (const auto &e : kLidLinks)
+        if (f == e.name)
+            return e.l;
+    return std::nullopt;
+}
+
+std::optional<GazeLink> gaze_link_from_string(const std::string &s) {
+    const std::string f = fold(s);
+    for (const auto &e : kGazeLinks)
+        if (f == e.name)
+            return e.g;
+    return std::nullopt;
+}
+
 bool is_signed_signal(const std::string &name) {
     const auto ends = [&](const char *suffix) {
         const size_t n = std::char_traits<char>::length(suffix);
@@ -140,11 +193,11 @@ bool validate(const ParamMap &p, std::string *error) {
         return fail(error, "target: internal signals ('_' prefix) cannot be remapped");
     const auto finite = [](double v) { return std::isfinite(v); };
     const std::pair<const char *, float> numbers[] = {
-        {"mute_value", p.mute_value}, {"in_min", p.in_min},         {"in_max", p.in_max},
+        {"mute_value", p.mute_value}, {"in_min", p.in_min},         {"in_max", p.in_max}, {"in_center", p.in_center},
         {"deadzone", p.deadzone},     {"ceiling", p.ceiling},       {"curve_amount", p.curve_amount},
         {"gain", p.gain},             {"offset", p.offset},         {"out_min", p.out_min},
         {"out_max", p.out_max},       {"ema_alpha", p.ema_alpha},   {"max_speed", p.max_speed},
-        {"combine_weight", p.combine_weight}, {"center_deadzone", p.center_deadzone}, {"mix", p.mix},
+        {"center_deadzone", p.center_deadzone}, {"mix", p.mix},
         {"min_confidence", p.min_confidence}, {"ema_alpha_fall", p.ema_alpha_fall},
         {"max_speed_fall", p.max_speed_fall}, {"hysteresis", p.hysteresis}, {"snap", p.snap},
     };
@@ -158,7 +211,6 @@ bool validate(const ParamMap &p, std::string *error) {
         {"deadzone", p.deadzone, 0, 1},
         {"ceiling", p.ceiling, 0, 1},
         {"ema_alpha", p.ema_alpha, 0, 1},
-        {"combine_weight", p.combine_weight, 0, 1},
         {"center_deadzone", p.center_deadzone, 0, 0.45f},
         {"mix", p.mix, 0, 1},
         {"min_confidence", p.min_confidence, 0, 1},
@@ -182,6 +234,20 @@ bool validate(const ParamMap &p, std::string *error) {
     for (const auto &[x, y] : p.points)
         if (!finite(x) || !finite(y) || x < 0 || x > 1)
             return fail(error, "points: each point needs a finite x in 0..1 and a finite y");
+    if (p.combines.size() > kMaxCombineSteps)
+        return fail(error, "combines: at most " + std::to_string(kMaxCombineSteps) + " steps");
+    for (size_t i = 0; i < p.combines.size(); i++) {
+        const CombineStep &s = p.combines[i];
+        const std::string where = "combines[" + std::to_string(i) + "].";
+        if (s.op == Combine::None)
+            return fail(error, where + "op: choose an operation");
+        if (s.source.empty())
+            return fail(error, where + "source: choose a signal");
+        if (!finite(s.scale) || s.scale < -10 || s.scale > 10)
+            return fail(error, where + "scale: must be in -10..10");
+        if (!finite(s.weight) || s.weight < 0 || s.weight > 1)
+            return fail(error, where + "weight: must be in 0..1");
+    }
     return true;
 }
 
@@ -229,17 +295,25 @@ json param_schema() {
                  {"group", "Source"},
                  {"hint", "The input signal. Empty uses the output's own signal."},
                  {"kind", "signal"}});
-    s.push_back(choice("combine", "Combine", "Source", "Combines the source with a second signal.", kCombines));
-    s.push_back({{"key", "source_b"},
-                 {"label", "Second source"},
-                 {"group", "Source"},
-                 {"hint", "The second input for Combine."},
-                 {"kind", "signal"}});
-    s.push_back(show_if(number("combine_weight", "Second source weight", "Source",
-                               "For Average: 0 = only the source, 0.5 = plain average, 1 = only the second source "
-                               "(like the VRCFT eyelid blend).",
-                               0, 1, 0.01),
-                        "combine", "average"));
+    {
+        // The step operations (without None).
+        json ops = json::array(), labels = json::array();
+        for (const auto &e : kCombines)
+            if (e.c != Combine::None) {
+                ops.push_back(e.name);
+                labels.push_back(e.label);
+            }
+        s.push_back({{"key", "combines"},
+                     {"label", "Combine"},
+                     {"group", "Source"},
+                     {"hint", "Steps applied in order to the source: each combines the value so far with "
+                              "scale x its signal. Average uses the weight of the step's signal (0.5 = plain "
+                              "average, like the VRCFT eyelid blend)."},
+                     {"kind", "combine_list"},
+                     {"options", ops},
+                     {"labels", labels},
+                     {"max_steps", kMaxCombineSteps}});
+    }
     s.push_back(boolean("enabled", "Enabled", "Source", "Off passes the source value through unchanged."));
     s.push_back(boolean("mute", "Mute", "Source", "Always outputs the mute value."));
     s.push_back(show_if(with(number("mute_value", "Mute value", "Source", "The value sent while muted.", 0, 1, 0.01),
@@ -252,6 +326,14 @@ json param_schema() {
     s.push_back(with(number("in_max", "Input max", "Input", "The raw value that maps to 1 (Baballonia upper bound).",
                             0, 1, 0.01),
                      "signed_min", -1));
+    s.push_back(boolean("use_center", "Use center", "Input",
+                        "Scales each side of the center on its own, so the center maps to the middle of the output "
+                        "(0 for gaze) even if the eye reaches further one way."));
+    s.push_back(show_if(with(number("in_center", "Input center", "Input",
+                                    "The raw value that maps to the middle: where the eye looks straight ahead.",
+                                    0, 1, 0.01),
+                             "signed_min", -1),
+                        "use_center", true));
     s.push_back(boolean("clamp_input", "Clamp input", "Input", "Clamps the normalized value to 0..1."));
     s.push_back(boolean("auto_calibrate", "Auto calibrate", "Input",
                         "Widens the input range to the lowest and highest source values seen so far."));
@@ -315,17 +397,20 @@ json to_json(const ParamMap &p) {
     json points = json::array();
     for (const auto &[x, y] : p.points)
         points.push_back({x, y});
+    json combines = json::array();
+    for (const auto &s : p.combines)
+        combines.push_back({{"op", to_string(s.op)}, {"source", s.source}, {"scale", s.scale}, {"weight", s.weight}});
     return {
         {"target", p.target},
         {"source", p.source},
-        {"source_b", p.source_b},
-        {"combine", to_string(p.combine)},
-        {"combine_weight", p.combine_weight},
+        {"combines", combines},
         {"enabled", p.enabled},
         {"mute", p.mute},
         {"mute_value", p.mute_value},
         {"in_min", p.in_min},
         {"in_max", p.in_max},
+        {"use_center", p.use_center},
+        {"in_center", p.in_center},
         {"clamp_input", p.clamp_input},
         {"auto_calibrate", p.auto_calibrate},
         {"min_confidence", p.min_confidence},
@@ -429,14 +514,47 @@ std::optional<ParamMap> param_from_json(const json &j, std::string *error) {
     ParamMap p = default_for(t->get<std::string>());
     Reader r(j, error);
     r.str("source", p.source);
-    r.str("source_b", p.source_b);
-    r.named("combine", p.combine, combine_from_string);
-    r.num("combine_weight", p.combine_weight);
+    if (const json *v = r.find("combines")) {
+        if (!v->is_array()) {
+            r.fail("combines: expected an array of steps");
+        } else {
+            for (size_t i = 0; i < v->size() && r.ok(); i++) {
+                const json &item = (*v)[i];
+                if (!item.is_object()) {
+                    r.fail("combines[" + std::to_string(i) + "]: expected an object");
+                    break;
+                }
+                CombineStep step;
+                Reader sr(item, error);
+                sr.named("op", step.op, combine_from_string);
+                sr.str("source", step.source);
+                sr.num("scale", step.scale);
+                sr.num("weight", step.weight);
+                if (!sr.ok()) {
+                    r.fail(error ? "combines[" + std::to_string(i) + "]." + *error : "combines");
+                    break;
+                }
+                p.combines.push_back(std::move(step));
+            }
+        }
+    } else {
+        // The older form with one second source.
+        std::string source_b;
+        Combine op = Combine::None;
+        float weight = 0.5f;
+        r.str("source_b", source_b);
+        r.named("combine", op, combine_from_string);
+        r.num("combine_weight", weight);
+        if (op != Combine::None && !source_b.empty())
+            p.combines.push_back(CombineStep{op, source_b, 1.0f, weight});
+    }
     r.flag("enabled", p.enabled);
     r.flag("mute", p.mute);
     r.num("mute_value", p.mute_value);
     r.num("in_min", p.in_min);
     r.num("in_max", p.in_max);
+    r.flag("use_center", p.use_center);
+    r.num("in_center", p.in_center);
     r.flag("clamp_input", p.clamp_input);
     r.flag("auto_calibrate", p.auto_calibrate);
     r.num("min_confidence", p.min_confidence);
@@ -491,11 +609,124 @@ std::optional<ParamMap> param_from_json(const json &j, std::string *error) {
     return p;
 }
 
+// The eye link ---------------------------------------------------------------------------------------------------
+
+json to_json(const EyeLink &l) {
+    return {{"lid", to_string(l.lid)},
+            {"sync_below", l.sync_below},
+            {"sync_ratio", l.sync_ratio},
+            {"sync_engage_s", l.sync_engage_s},
+            {"blink_couple_ms", l.blink_couple_ms},
+            {"link_widen", l.link_widen},
+            {"link_squint", l.link_squint},
+            {"gaze", to_string(l.gaze)},
+            {"shared_vertical", l.shared_vertical},
+            {"vergence_max", l.vergence_max},
+            {"vergence_gain", l.vergence_gain},
+            {"vergence_smooth_s", l.vergence_smooth_s},
+            {"closed_follows", l.closed_follows},
+            {"closed_below", l.closed_below}};
+}
+
+std::optional<EyeLink> eye_link_from_json(const json &j, std::string *error) {
+    if (!j.is_object()) {
+        fail(error, "eye_link: expected an object");
+        return std::nullopt;
+    }
+    EyeLink l;
+    Reader r(j, error);
+    r.named("lid", l.lid, lid_link_from_string);
+    r.num("sync_below", l.sync_below);
+    r.num("sync_ratio", l.sync_ratio);
+    r.num("sync_engage_s", l.sync_engage_s);
+    r.num("blink_couple_ms", l.blink_couple_ms);
+    r.flag("link_widen", l.link_widen);
+    r.flag("link_squint", l.link_squint);
+    r.named("gaze", l.gaze, gaze_link_from_string);
+    r.flag("shared_vertical", l.shared_vertical);
+    r.num("vergence_max", l.vergence_max);
+    r.num("vergence_gain", l.vergence_gain);
+    r.num("vergence_smooth_s", l.vergence_smooth_s);
+    r.flag("closed_follows", l.closed_follows);
+    r.num("closed_below", l.closed_below);
+    if (!r.ok())
+        return std::nullopt;
+    const struct {
+        const char *key;
+        float v, lo, hi;
+    } ranges[] = {
+        {"sync_below", l.sync_below, 0, 1},          {"sync_ratio", l.sync_ratio, 1, 10},
+        {"sync_engage_s", l.sync_engage_s, 0, 5},    {"blink_couple_ms", l.blink_couple_ms, 0, 500},
+        {"vergence_max", l.vergence_max, 0, 1},      {"vergence_gain", l.vergence_gain, 0, 5},
+        {"vergence_smooth_s", l.vergence_smooth_s, 0, 5}, {"closed_below", l.closed_below, 0, 1},
+    };
+    for (const auto &rg : ranges)
+        if (!std::isfinite(rg.v) || rg.v < rg.lo || rg.v > rg.hi) {
+            fail(error, std::string("eye_link.") + rg.key + ": must be in " + fmt(rg.lo) + ".." + fmt(rg.hi));
+            return std::nullopt;
+        }
+    return l;
+}
+
+EyeLink recommended_eye_link() {
+    EyeLink l;
+    l.lid = LidLink::Sync;
+    l.blink_couple_ms = 130;
+    l.link_widen = l.link_squint = true;
+    l.gaze = GazeLink::Vergence;
+    l.closed_follows = true;
+    return l;
+}
+
+json eye_link_schema() {
+    json s = json::array();
+    s.push_back(choice("lid", "Lids", "Lids",
+                       "Sync averages small differences between the eyes away and lets a wink through.", kLidLinks));
+    s.push_back(show_if(number("sync_below", "Sync up to", "Lids",
+                               "Lid differences up to this are averaged fully (EyeTrackVR uses 0.12).", 0, 0.5, 0.01),
+                        "lid", "sync"));
+    s.push_back(show_if(number("sync_ratio", "Wink at", "Lids",
+                               "A difference above Sync up to x this passes through unchanged (a wink).", 1, 5, 0.1),
+                        "lid", "sync"));
+    s.push_back(show_if(number("sync_engage_s", "Re-sync time", "Lids",
+                               "Seconds to blend back in after a wink; letting go is instant.", 0, 2, 0.05),
+                        "lid", "sync"));
+    s.push_back(number("blink_couple_ms", "Blink coupling (ms)", "Lids",
+                       "A one-sided close shorter than this closes both eyes, so a blink that one eye sees late is "
+                       "not a wink. 0 = off; 130 is a good start.",
+                       0, 300, 5));
+    s.push_back(boolean("link_widen", "Link widen", "Lids", "Applies the same sync to Widen."));
+    s.push_back(boolean("link_squint", "Link squint", "Lids", "Applies the same sync to Squint."));
+    s.push_back(choice("gaze", "Gaze", "Gaze",
+                       "Linked modes use one direction for both eyes; vergence adds a limited inward turn for near "
+                       "objects and never turns the eyes outward.",
+                       kGazeLinks));
+    s.push_back(show_if(boolean("shared_vertical", "Shared vertical", "Gaze",
+                                "One up/down value for both eyes, weighted by how open each eye is."),
+                        "gaze", json::array({"vergence", "cyclopean"})));
+    s.push_back(show_if(number("vergence_max", "Max inward turn", "Gaze", "Per eye, in -1..1 units.", 0, 0.5, 0.01),
+                        "gaze", "vergence"));
+    s.push_back(show_if(number("vergence_gain", "Inward turn gain", "Gaze", "Scales the measured inward turn.", 0,
+                               3, 0.05),
+                        "gaze", "vergence"));
+    s.push_back(show_if(number("vergence_smooth_s", "Inward turn smoothing", "Gaze",
+                               "Seconds; steadies the inward turn.", 0, 1, 0.01),
+                        "gaze", "vergence"));
+    s.push_back(boolean("closed_follows", "Closed eye follows", "Gaze",
+                        "A closed eye copies the open eye's gaze (plus their usual offset), so a wink does not "
+                        "make the closed eye wander."));
+    s.push_back(show_if(number("closed_below", "Closed below", "Gaze", "Lid value under which an eye counts as closed.",
+                               0, 0.6, 0.01),
+                        "closed_follows", true));
+    return s;
+}
+
 json to_json(const Profile &p) {
     json params = json::array();
     for (const auto &m : p.params)
         params.push_back(to_json(m));
-    return {{"name", p.name}, {"bypass", p.bypass}, {"params", params}, {"hidden", p.hidden}};
+    return {{"name", p.name},     {"bypass", p.bypass},           {"params", params},
+            {"hidden", p.hidden}, {"eye_link", to_json(p.eye_link)}};
 }
 
 std::optional<Profile> profile_from_json(const json &j, std::string *error) {
@@ -554,6 +785,12 @@ std::optional<Profile> profile_from_json(const json &j, std::string *error) {
             if (std::find(p.hidden.begin(), p.hidden.end(), name) == p.hidden.end())
                 p.hidden.push_back(name);
         }
+    }
+    if (const json *v = r.find("eye_link")) {
+        auto l = eye_link_from_json(*v, error);
+        if (!l)
+            return std::nullopt;
+        p.eye_link = *l;
     }
     return p;
 }

@@ -1,6 +1,7 @@
 // Builds editors from the field schemas of the runtime (remap::param_schema(), oscr::route_schema()), so a new field
 // on the C++ side shows up here without UI changes. Schema entry: {key, label, hint, group, kind, min, max, step,
-// signed_min, options, labels, show_if}. Kinds: number, bool, choice, signal, text, points, one_euro, mappings; an
+// signed_min, options, labels, show_if}. Kinds: number, bool, choice, signal, text, points, one_euro, mappings,
+// combine_list; an
 // unknown kind falls back to an editor for the value's JSON type.
 'use strict';
 
@@ -77,7 +78,7 @@ function makeField(f, v, opts, changed) {
         changed(key);
     });
     let kind = f.kind;
-    if (!['number', 'bool', 'choice', 'signal', 'text', 'points', 'one_euro', 'mappings'].includes(kind)) {
+    if (!['number', 'bool', 'choice', 'signal', 'text', 'points', 'one_euro', 'mappings', 'combine_list'].includes(kind)) {
         const t = typeof v[key];
         kind = t === 'number' ? 'number' : t === 'boolean' ? 'bool' : t === 'string' ? 'text'
             : Array.isArray(v[key]) && v[key].every((p) => Array.isArray(p)) ? 'points'
@@ -155,6 +156,11 @@ function makeField(f, v, opts, changed) {
             }
         };
         ctl.append(box);
+    } else if (kind === 'combine_list') {
+        const ed = combineEditor(f, () => v[key] || [], (list) => { v[key] = list; load(); changed(key); });
+        load = ed.load;
+        row.style.gridTemplateColumns = '1fr';
+        ctl.append(ed.el);
     } else if (kind === 'mappings') {
         const ed = mappingsEditor(() => v[key] || [], (list) => { v[key] = list; load(); changed(key); });
         load = ed.load;
@@ -227,6 +233,62 @@ function pointsEditor(get, set) {
         set(p);
     });
     return { el: wrap, draw };
+}
+
+// A list editor for remap combine steps: each step is value = op(value so far, scale x signal), applied in order.
+function combineEditor(f, get, set) {
+    const ops = f.options || ['max', 'min', 'average', 'add', 'subtract', 'multiply'];
+    const labels = f.labels || ops;
+    const max = f.max_steps || 8;
+    const body = B.el('div', { class: 'combine-steps' });
+    const summary = B.el('div', { class: 'muted mono', style: { fontSize: '11px', marginTop: '4px', overflowWrap: 'anywhere' } });
+    const addBtn = B.el('button', { class: 'small', onclick: () => set(get().concat([{ op: 'max', source: '', scale: 1, weight: 0.5 }])) }, 'Add step');
+    const el = B.el('div', { class: 'grow' }, body,
+        B.el('div', { class: 'row', style: { marginTop: '4px' } }, addBtn,
+            B.el('span', { class: 'muted' }, 'Steps run top to bottom on the source value.')),
+        summary);
+    const fmtNum = (x) => +Number(x).toFixed(3);
+    const describe = (list) => {
+        let s = 'source';
+        for (const st of list) {
+            const sig = (st.scale !== undefined && +st.scale !== 1 ? fmtNum(st.scale) + '×' : '') + (st.source || '?');
+            s = st.op === 'average' ? `avg(${s}, ${sig}; w ${fmtNum(st.weight ?? 0.5)})` : `${st.op}(${s}, ${sig})`;
+        }
+        return list.length ? '= ' + s : 'No steps: the source is used as it is.';
+    };
+    const load = () => {
+        const list = get();
+        body.textContent = '';
+        list.forEach((st, i) => {
+            const upd = (k, val) => { const l = clone(get()); l[i] = Object.assign({}, l[i], { [k]: val }); set(l); };
+            const move = (d) => {
+                const l = clone(get()), j = i + d;
+                if (j < 0 || j >= l.length) return;
+                [l[i], l[j]] = [l[j], l[i]];
+                set(l);
+            };
+            const sel = B.el('select', { title: 'Operation' });
+            ops.forEach((o, k) => sel.append(B.el('option', { value: o, selected: st.op === o }, labels[k] || o)));
+            sel.addEventListener('change', () => upd('op', sel.value));
+            const src = B.el('input', { value: st.source || '', placeholder: 'signal', spellcheck: false, style: { minWidth: '130px' }, title: 'The signal of this step' });
+            src.addEventListener('change', () => upd('source', src.value.trim()));
+            B.signalPicker(src, (n) => upd('source', n));
+            const scale = B.el('input', { type: 'number', step: 0.05, value: st.scale ?? 1, title: 'Scale: multiplies the signal first', style: { width: '70px' } });
+            scale.addEventListener('change', () => upd('scale', +scale.value));
+            const weight = B.el('input', { type: 'number', step: 0.05, min: 0, max: 1, value: st.weight ?? 0.5, title: 'Average weight of this signal (0.5 = plain average)', style: { width: '70px' } });
+            weight.addEventListener('change', () => upd('weight', B.clamp(+weight.value, 0, 1)));
+            const wrap = B.el('span', { class: 'muted', style: { display: st.op === 'average' ? '' : 'none' } }, 'w ', weight);
+            body.append(B.el('div', { class: 'row nowrap', style: { marginBottom: '4px' } },
+                B.el('span', { class: 'muted mono', style: { width: '18px' } }, String(i + 1)), sel, B.el('span', { class: 'muted' }, '×'), scale, src, wrap,
+                B.el('span', { class: 'spacer' }),
+                B.el('button', { class: 'small', title: 'Move up', disabled: i === 0, onclick: () => move(-1) }, '↑'),
+                B.el('button', { class: 'small', title: 'Move down', disabled: i === list.length - 1, onclick: () => move(1) }, '↓'),
+                B.el('button', { class: 'small danger', title: 'Remove this step', onclick: () => { const l = clone(get()); l.splice(i, 1); set(l); } }, '×')));
+        });
+        addBtn.disabled = list.length >= max;
+        summary.textContent = describe(list);
+    };
+    return { el, load };
 }
 
 // A table editor for OSC mappings: address, expression, scale, offset, type.

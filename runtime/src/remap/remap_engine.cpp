@@ -1,12 +1,13 @@
-// The stateful mapper: filters, rate limits, hidden and virtual outputs, and calibration.
+// The stateful mapper: a plan compiled from the profile, filters, rate limits, hidden and virtual outputs, and
+// calibration.
 
 #include "remap/remap.h"
 #include "remap/remap_internal.h"
 
 #include <algorithm>
 #include <cmath>
-#include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace babble::remap {
 
@@ -26,29 +27,56 @@ struct Engine::State {
     float auto_min = 0, auto_max = 0;
 };
 
+// Everything an update needs, resolved to indices.
+struct Engine::Plan {
+    struct Step {
+        Combine op;
+        uint32_t idx;               // The raw index of the step's signal.
+        float scale, weight;
+    };
+    struct Item {
+        int raw = -1;               // The raw index of the output's own name, -1 for a virtual output.
+        const ParamMap *map = nullptr;   // Null: pass the raw value through.
+        uint32_t src = 0;           // The raw index of the source (maps only).
+        uint32_t step_begin = 0, step_end = 0;
+        State *st = nullptr;
+        CalibAcc *calib = nullptr;
+    };
+    std::vector<std::string> names;  // The raw names this plan was made for.
+    std::vector<Item> items;
+    std::vector<std::string> out_names;
+    std::vector<Step> steps;
+    // The output index of each eye signal for the link stage, -1 if missing.
+    enum EyeSlot { kLL, kRL, kLW, kRW, kLS, kRS, kLX, kLY, kRX, kRY, kEyeSlots };
+    int eye[kEyeSlots];
+};
+
+// The time-based part of the eye link.
+struct Engine::LinkState {
+    uint64_t last_ns = 0;
+    float lid_w = -1, widen_w = -1, squint_w = -1;   // The sync weights (-1 = not started).
+    uint64_t lopsided_since = 0;
+    bool verg_init = false;
+    float verg = 0;
+    bool off_init = false;
+    float off_x = 0, off_y = 0;      // The usual left - right gaze, for an eye that is closed.
+    bool y_init = false;
+    float last_y = 0;
+};
+
+Engine::Engine() = default;
+Engine::~Engine() = default;
+Engine::Engine(Engine &&) noexcept = default;
+Engine &Engine::operator=(Engine &&) noexcept = default;
+
 namespace {
 
-using Lookup = std::unordered_map<std::string, size_t>;
-
-// Reads the (combined) source of p from the snapshot, or returns false if the source is missing.
-bool read_source(const ParamMap &p, const ExpressionState::Snapshot &raw, const Lookup &index, Signal &out) {
-    const auto a = index.find(p.source.empty() ? p.target : p.source);
-    if (a == index.end())
-        return false;
-    out = raw.signals[a->second];
-    if (p.combine == Combine::None || p.source_b.empty())
-        return true;
-    const auto b = index.find(p.source_b);
-    if (b == index.end())
-        return true;
-    const Signal &sb = raw.signals[b->second];
-    out.value = combine(p.combine, out.value, sb.value, p.combine_weight);
-    out.confidence = std::min(out.confidence, sb.confidence);
-    out.t_ns = std::max(out.t_ns, sb.t_ns);
-    return true;
-}
-
 float output_span(const ParamMap &p) { return std::fabs(p.out_max - p.out_min); }
+
+void fill_trace(Trace *t, float v) {
+    if (t)
+        t->source = t->normalized = t->deadzoned = t->curved = t->gained = t->output = t->smoothed = t->final = v;
+}
 
 }
 
@@ -72,196 +100,438 @@ void Engine::set_profile(Profile p) {
         it = kept ? std::next(it) : state_.erase(it);
     }
     profile_ = std::move(p);
+    dirty_ = true;   // The plan points into profile_.params.
 }
 
-void Engine::reset_filters() { state_.clear(); }
+void Engine::reset_filters() {
+    state_.clear();
+    dirty_ = true;   // The plan points at the states.
+}
 
-void Engine::process(const ExpressionState::Snapshot &raw, uint64_t now_ns, std::vector<Output> &out) {
-    out.clear();
-    const size_t n = std::min(raw.names.size(), raw.signals.size());
-    Lookup index;
-    index.reserve(n);
-    for (size_t i = 0; i < n; i++)
-        index.emplace(raw.names[i], i);
-
-    // Calibration records the source of each target before any mapping.
-    if (calibrating_) {
-        for (auto &[target, c] : calib_) {
-            const auto it = std::find_if(profile_.params.begin(), profile_.params.end(),
-                                         [&](const ParamMap &m) { return m.target == target; });
-            Signal s;
-            if (!read_source(it != profile_.params.end() ? *it : default_for(target), raw, index, s))
-                continue;
-            if (c.samples == 0) {
-                c.min = c.max = s.value;
-            } else {
-                c.min = std::min(c.min, s.value);
-                c.max = std::max(c.max, s.value);
-            }
-            c.samples++;
-        }
-    }
-
-    if (profile_.bypass) {
-        for (size_t i = 0; i < n; i++)
-            out.push_back(Output{raw.names[i], raw.signals[i], raw.signals[i], Trace{}, false});
-        for (auto &o : out)
-            o.trace.source = o.trace.normalized = o.trace.deadzoned = o.trace.curved = o.trace.gained =
-                o.trace.output = o.trace.smoothed = o.trace.final = o.raw.value;
-        return;
-    }
-
-    std::unordered_map<std::string, const ParamMap *> maps;
+bool Engine::compile(const std::vector<std::string> &raw_names) {
+    if (plan_ && !dirty_ && plan_->names == raw_names)
+        return false;
+    auto plan = std::make_unique<Plan>();
+    plan->names = raw_names;
+    std::unordered_map<std::string_view, uint32_t> index;
+    index.reserve(raw_names.size());
+    for (uint32_t i = 0; i < raw_names.size(); i++)
+        index.emplace(raw_names[i], i);
+    const auto find = [&](const std::string &name) -> int {
+        const auto it = index.find(name);
+        return it == index.end() ? -1 : int(it->second);
+    };
+    std::unordered_map<std::string_view, const ParamMap *> maps;
     for (const auto &m : profile_.params)
         maps.emplace(m.target, &m);
-    const std::set<std::string> hidden(profile_.hidden.begin(), profile_.hidden.end());
+    const std::unordered_set<std::string_view> hidden(profile_.hidden.begin(), profile_.hidden.end());
+    const auto calib_of = [&](const std::string &name) -> CalibAcc * {
+        if (!calibrating_)
+            return nullptr;
+        const auto it = calib_.find(name);
+        return it == calib_.end() ? nullptr : &it->second;
+    };
 
-    const auto map_one = [&](const ParamMap &p, const Signal &src) {
-        Output o;
-        o.name = p.target;
-        o.raw = src;
-        o.has_map = true;
+    // Resolves a map's source and steps; false if its source does not exist.
+    const auto add_map = [&](Plan::Item &item, const ParamMap &p) {
+        const int src = find(p.source.empty() ? p.target : p.source);
+        if (src < 0)
+            return false;
+        item.map = &p;
+        item.src = uint32_t(src);
+        item.step_begin = uint32_t(plan->steps.size());
+        for (const auto &s : p.combines) {
+            const int idx = find(s.source);
+            if (idx >= 0 && s.op != Combine::None)
+                plan->steps.push_back({s.op, uint32_t(idx), s.scale, s.weight});
+        }
+        item.step_end = uint32_t(plan->steps.size());
         auto &sp = state_[p.target];
         if (!sp)
             sp = std::make_shared<State>();
-        State &st = *sp;
+        item.st = sp.get();
+        return true;
+    };
 
-        if (p.mute || !p.enabled) {
-            const float v = shape(p, src.value, &o.trace);
-            st = State{};
-            o.mapped = Signal{v, src.confidence, src.t_ns};
-            return o;
+    for (uint32_t i = 0; i < raw_names.size(); i++) {
+        const std::string &name = raw_names[i];
+        Plan::Item item;
+        item.raw = int(i);
+        if (!profile_.bypass && !detail::is_internal(name)) {
+            if (hidden.count(name))
+                continue;
+            if (const auto m = maps.find(name); m != maps.end())
+                add_map(item, *m->second);
         }
+        if (!detail::is_internal(name))
+            item.calib = calib_of(name);
+        plan->items.push_back(item);
+        plan->out_names.push_back(name);
+    }
+    // Virtual outputs: targets that are not raw signals.
+    if (!profile_.bypass)
+        for (const auto &p : profile_.params) {
+            if (index.count(p.target) || hidden.count(p.target))
+                continue;
+            Plan::Item item;
+            if (!add_map(item, p))
+                continue;
+            item.calib = calib_of(p.target);
+            plan->items.push_back(item);
+            plan->out_names.push_back(p.target);
+        }
+    static const char *const kEyeNames[Plan::kEyeSlots] = {
+        "LeftEyeLid",    "RightEyeLid", "LeftEyeWiden", "RightEyeWiden", "LeftEyeSquint",
+        "RightEyeSquint", "LeftEyeX",   "LeftEyeY",     "RightEyeX",     "RightEyeY"};
+    for (int s = 0; s < Plan::kEyeSlots; s++) {
+        const auto it = std::find(plan->out_names.begin(), plan->out_names.end(), kEyeNames[s]);
+        plan->eye[s] = it == plan->out_names.end() ? -1 : int(it - plan->out_names.begin());
+    }
+    plan_ = std::move(plan);
+    dirty_ = false;
+    return true;
+}
 
-        const bool fresh = !st.has_last || src.t_ns == 0 || src.t_ns != st.last_src_t;
-        const bool gated = st.has_last && src.confidence < p.min_confidence;
-        const bool advance = fresh && !gated;
+bool Engine::needs_compile(size_t raw_count) const { return !plan_ || dirty_ || plan_->names.size() != raw_count; }
 
-        // auto_calibrate replaces the input range with the range seen so far once it is wide enough.
-        const ParamMap *pp = &p;
-        ParamMap calibrated;
-        if (p.auto_calibrate) {
-            if (advance) {
-                if (!st.auto_init) {
-                    st.auto_min = st.auto_max = src.value;
-                    st.auto_init = true;
-                } else {
-                    st.auto_min = std::min(st.auto_min, src.value);
-                    st.auto_max = std::max(st.auto_max, src.value);
-                }
+size_t Engine::output_count() const { return plan_ ? plan_->items.size() : 0; }
+
+const std::string &Engine::output_name(size_t i) const { return plan_->out_names[i]; }
+
+bool Engine::output_has_map(size_t i) const { return plan_->items[i].map != nullptr; }
+
+namespace {
+
+// Steps 8 and 9 and the confidence gate for one mapped value; the shape (steps 2 to 7) is done here as well.
+template <class State>
+Signal map_value(const ParamMap &p, State &st, const Signal &src, uint64_t now_ns, Trace *trace) {
+    if (p.mute || !p.enabled) {
+        const float v = shape(p, src.value, trace);
+        st = State{};
+        return Signal{v, src.confidence, src.t_ns};
+    }
+
+    const bool fresh = !st.has_last || src.t_ns == 0 || src.t_ns != st.last_src_t;
+    const bool gated = st.has_last && src.confidence < p.min_confidence;
+    const bool advance = fresh && !gated;
+
+    // auto_calibrate replaces the input range with the range seen so far once it is wide enough.
+    float in_min = p.in_min, in_max = p.in_max;
+    if (p.auto_calibrate) {
+        if (advance) {
+            if (!st.auto_init) {
+                st.auto_min = st.auto_max = src.value;
+                st.auto_init = true;
+            } else {
+                st.auto_min = std::min(st.auto_min, src.value);
+                st.auto_max = std::max(st.auto_max, src.value);
             }
-            if (st.auto_init && st.auto_max - st.auto_min >= detail::kMinCalibrationSpan) {
-                calibrated = p;
-                const bool reversed = p.in_min > p.in_max;
-                calibrated.in_min = reversed ? st.auto_max : st.auto_min;
-                calibrated.in_max = reversed ? st.auto_min : st.auto_max;
-                pp = &calibrated;
-            }
+        }
+        if (st.auto_init && st.auto_max - st.auto_min >= detail::kMinCalibrationSpan) {
+            const bool reversed = p.in_min > p.in_max;
+            in_min = reversed ? st.auto_max : st.auto_min;
+            in_max = reversed ? st.auto_min : st.auto_max;
+        }
+    } else {
+        st.auto_init = false;
+    }
+
+    float v = detail::shape_range(p, in_min, in_max, src.value, trace);
+    if (!advance) {
+        // A repeated or low-confidence sample holds the last output.
+        if (trace) {
+            trace->smoothed = st.last_smoothed;
+            trace->final = st.last_final;
+        }
+        return Signal{st.last_final, src.confidence, src.t_ns};
+    }
+
+    double dt = 0;
+    if (st.has_last && src.t_ns && st.last_src_t && src.t_ns > st.last_src_t)
+        dt = double(src.t_ns - st.last_src_t) * 1e-9;
+    else if (st.has_last && now_ns > st.last_now)
+        dt = double(now_ns - st.last_now) * 1e-9;
+
+    // 8. smoothing
+    if (p.smoothing != st.mode) {
+        st.mode = p.smoothing;
+        st.ema_init = false;
+        st.euro = OneEuro(1, p.one_euro);
+        st.euro_params = p.one_euro;
+    }
+    if (p.smoothing == Smoothing::Ema) {
+        if (!st.ema_init) {
+            st.ema = v;
+            st.ema_init = true;
         } else {
-            st.auto_init = false;
+            const float alpha = v >= st.ema || p.ema_alpha_fall <= 0 ? p.ema_alpha : p.ema_alpha_fall;
+            st.ema += alpha * (v - st.ema);
         }
-
-        float v = shape(*pp, src.value, &o.trace);
-        if (!advance) {
-            // A repeated or low-confidence sample holds the last output.
-            o.trace.smoothed = st.last_smoothed;
-            o.trace.final = st.last_final;
-            o.mapped = Signal{st.last_final, src.confidence, src.t_ns};
-            return o;
-        }
-
-        double dt = 0;
-        if (st.has_last && src.t_ns && st.last_src_t && src.t_ns > st.last_src_t)
-            dt = double(src.t_ns - st.last_src_t) * 1e-9;
-        else if (st.has_last && now_ns > st.last_now)
-            dt = double(now_ns - st.last_now) * 1e-9;
-
-        // 8. smoothing
-        if (p.smoothing != st.mode) {
-            st.mode = p.smoothing;
-            st.ema_init = false;
+        v = st.ema;
+    } else if (p.smoothing == Smoothing::OneEuro) {
+        if (!(st.euro_params == p.one_euro)) {
             st.euro = OneEuro(1, p.one_euro);
             st.euro_params = p.one_euro;
         }
-        if (p.smoothing == Smoothing::Ema) {
-            if (!st.ema_init) {
-                st.ema = v;
-                st.ema_init = true;
-            } else {
-                const float alpha = v >= st.ema || p.ema_alpha_fall <= 0 ? p.ema_alpha : p.ema_alpha_fall;
-                st.ema += alpha * (v - st.ema);
-            }
-            v = st.ema;
-        } else if (p.smoothing == Smoothing::OneEuro) {
-            if (!(st.euro_params == p.one_euro)) {
-                st.euro = OneEuro(1, p.one_euro);
-                st.euro_params = p.one_euro;
-            }
-            v = float(st.euro.apply(double(v), dt));
-        }
-        if (p.hysteresis > 0 && st.has_last && std::fabs(v - st.last_smoothed) < p.hysteresis * output_span(p))
-            v = st.last_smoothed;
-        o.trace.smoothed = v;
-        const float smoothed = v;
+        v = float(st.euro.apply(double(v), dt));
+    }
+    if (p.hysteresis > 0 && st.has_last && std::fabs(v - st.last_smoothed) < p.hysteresis * output_span(p))
+        v = st.last_smoothed;
+    if (trace)
+        trace->smoothed = v;
+    const float smoothed = v;
 
-        // 9. rate limit
-        if (st.has_last && dt > 0) {
-            const float delta = v - st.last_final;
-            const float fall = p.max_speed_fall > 0 ? p.max_speed_fall : p.max_speed;
-            if (delta > 0 && p.max_speed > 0)
-                v = st.last_final + std::min(delta, float(p.max_speed * dt));
-            else if (delta < 0 && fall > 0)
-                v = st.last_final + std::max(delta, float(-fall * dt));
-        }
-        if (p.snap > 0) {
-            const float lo = std::min(p.out_min, p.out_max), hi = std::max(p.out_min, p.out_max);
-            const float band = p.snap * (hi - lo);
-            if (v - lo <= band)
-                v = lo;
-            else if (hi - v <= band)
-                v = hi;
-        }
-        o.trace.final = v;
+    // 9. rate limit
+    if (st.has_last && dt > 0) {
+        const float delta = v - st.last_final;
+        const float fall = p.max_speed_fall > 0 ? p.max_speed_fall : p.max_speed;
+        if (delta > 0 && p.max_speed > 0)
+            v = st.last_final + std::min(delta, float(p.max_speed * dt));
+        else if (delta < 0 && fall > 0)
+            v = st.last_final + std::max(delta, float(-fall * dt));
+    }
+    if (p.snap > 0) {
+        const float lo = std::min(p.out_min, p.out_max), hi = std::max(p.out_min, p.out_max);
+        const float band = p.snap * (hi - lo);
+        if (v - lo <= band)
+            v = lo;
+        else if (hi - v <= band)
+            v = hi;
+    }
+    if (trace)
+        trace->final = v;
 
-        st.has_last = true;
-        st.last_src_t = src.t_ns;
-        st.last_now = now_ns;
-        st.last_smoothed = smoothed;
-        st.last_final = v;
-        o.mapped = Signal{v, src.confidence, src.t_ns};
-        return o;
+    st.has_last = true;
+    st.last_src_t = src.t_ns;
+    st.last_now = now_ns;
+    st.last_smoothed = smoothed;
+    st.last_final = v;
+    return Signal{v, src.confidence, src.t_ns};
+}
+
+constexpr size_t kMaxCalibSamples = 16384;
+
+// Acc is Engine::CalibAcc (a template, because that type is private).
+template <class Acc> void record(Acc &a, float v) {
+    auto &c = a.r;
+    if (c.samples == 0) {
+        c.min = c.max = v;
+    } else {
+        c.min = std::min(c.min, v);
+        c.max = std::max(c.max, v);
+    }
+    c.samples++;
+    if (a.skip > 0) {
+        a.skip--;
+        return;
+    }
+    a.skip = a.stride - 1;
+    if (a.samples.size() >= kMaxCalibSamples) {
+        // Keep every other sample and take half as many from now on.
+        size_t j = 0;
+        for (size_t i = 0; i < a.samples.size(); i += 2)
+            a.samples[j++] = a.samples[i];
+        a.samples.resize(j);
+        a.stride *= 2;
+        a.skip = a.stride - 1;
+    }
+    a.samples.push_back(v);
+}
+
+float percentile_of(std::vector<float> &sorted, double pct) {
+    if (sorted.empty())
+        return 0;
+    const double pos = pct / 100.0 * double(sorted.size() - 1);
+    const size_t lo = size_t(pos);
+    const size_t hi = std::min(lo + 1, sorted.size() - 1);
+    return float(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - double(lo)));
+}
+
+}
+
+void Engine::run(const Signal *raw, size_t n, uint64_t now_ns, Signal *mapped, Signal *source, Trace *traces) {
+    if (!plan_)
+        return;
+    const Plan &plan = *plan_;
+    const auto at = [&](uint32_t i) { return i < n ? raw[i] : Signal{}; };
+    for (size_t i = 0; i < plan.items.size(); i++) {
+        const Plan::Item &item = plan.items[i];
+        Trace *trace = traces ? &traces[i] : nullptr;
+        if (!item.map) {
+            const Signal s = at(uint32_t(item.raw));
+            mapped[i] = s;
+            if (source)
+                source[i] = s;
+            fill_trace(trace, s.value);
+            if (item.calib)
+                record(*item.calib, s.value);
+            continue;
+        }
+        // 1. source and combine steps
+        Signal s = at(item.src);
+        for (uint32_t k = item.step_begin; k < item.step_end; k++) {
+            const Plan::Step &step = plan.steps[k];
+            const Signal b = at(step.idx);
+            s.value = combine(step.op, s.value, b.value * step.scale, step.weight);
+            s.confidence = std::min(s.confidence, b.confidence);
+            s.t_ns = std::max(s.t_ns, b.t_ns);
+        }
+        if (source)
+            source[i] = s;
+        if (item.calib)
+            record(*item.calib, s.value);
+        mapped[i] = map_value(*item.map, *item.st, s, now_ns, trace);
+    }
+    link_eyes(mapped, traces, now_ns);
+}
+
+namespace {
+
+float smoothstep(float e0, float e1, float x) {
+    if (e1 <= e0)
+        return x < e0 ? 0.0f : 1.0f;
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// The blend factor of a first-order filter with time constant tau over dt (1 = jump to the target).
+float follow(double dt, float tau) {
+    if (dt <= 0)
+        return 1;
+    return tau <= 1e-4f ? 1.0f : float(1.0 - std::exp(-dt / double(tau)));
+}
+
+}
+
+void Engine::link_eyes(Signal *mapped, Trace *traces, uint64_t now_ns) {
+    const EyeLink &L = profile_.eye_link;
+    if (profile_.bypass || !plan_)
+        return;
+    if (L.lid == LidLink::Independent && L.gaze == GazeLink::Independent && !L.closed_follows && !L.link_widen &&
+        !L.link_squint && L.blink_couple_ms <= 0) {
+        link_.reset();
+        return;
+    }
+    if (!link_)
+        link_ = std::make_unique<LinkState>();
+    LinkState &st = *link_;
+    double dt = st.last_ns && now_ns > st.last_ns ? double(now_ns - st.last_ns) * 1e-9 : 0;
+    dt = std::min(dt, 0.5);
+    st.last_ns = now_ns;
+
+    const int *eye = plan_->eye;
+    const auto val = [&](int slot) -> float * { return eye[slot] >= 0 ? &mapped[eye[slot]].value : nullptr; };
+    float *lid_l = val(Plan::kLL), *lid_r = val(Plan::kRL);
+    // How open each eye is before the link, for the gaze weights.
+    const float open_l = lid_l ? std::clamp(*lid_l, 0.0f, 1.0f) : 1.0f;
+    const float open_r = lid_r ? std::clamp(*lid_r, 0.0f, 1.0f) : 1.0f;
+
+    // Moves both values toward their middle by the weight w: 1 = equal, 0 = unchanged.
+    const auto couple = [&](float *l, float *r, float &w, float below, bool average) {
+        if (!l || !r)
+            return;
+        const float gap = *r - *l;
+        float target = average ? 1.0f : 1.0f - smoothstep(below, below * L.sync_ratio, std::fabs(gap));
+        if (w < 0 || target < w)
+            w = target;   // Lets go at once, so a wink is not delayed.
+        else
+            w += (target - w) * follow(dt, L.sync_engage_s);
+        *l += w * gap / 2;
+        *r -= w * gap / 2;
     };
+    if (L.lid != LidLink::Independent)
+        couple(lid_l, lid_r, st.lid_w, L.sync_below, L.lid == LidLink::Average);
+    if (L.blink_couple_ms > 0 && lid_l && lid_r) {
+        const float lo = std::min(*lid_l, *lid_r), hi = std::max(*lid_l, *lid_r);
+        if (lo < 0.35f && hi > 0.6f) {
+            if (!st.lopsided_since)
+                st.lopsided_since = now_ns ? now_ns : 1;
+            // A short lopsided close is a blink that one eye's tracking saw late: close both.
+            if (double(now_ns - st.lopsided_since) < double(L.blink_couple_ms) * 1e6)
+                *lid_l = *lid_r = lo;
+        } else {
+            st.lopsided_since = 0;
+        }
+    }
+    if (L.link_widen)
+        couple(val(Plan::kLW), val(Plan::kRW), st.widen_w, 0.10f, false);
+    if (L.link_squint)
+        couple(val(Plan::kLS), val(Plan::kRS), st.squint_w, 0.10f, false);
 
-    for (size_t i = 0; i < n; i++) {
-        const std::string &name = raw.names[i];
-        const Signal &s = raw.signals[i];
-        if (detail::is_internal(name)) {
-            Output o{name, s, s, Trace{}, false};
-            o.trace.source = o.trace.final = s.value;
-            out.push_back(std::move(o));
-            continue;
+    float *xl = val(Plan::kLX), *yl = val(Plan::kLY), *xr = val(Plan::kRX), *yr = val(Plan::kRY);
+    if (xl && xr && yl && yr && (L.gaze != GazeLink::Independent || L.closed_follows)) {
+        const bool l_open = open_l >= L.closed_below, r_open = open_r >= L.closed_below;
+        if (L.closed_follows) {
+            if (l_open && r_open) {
+                // Learn the usual difference between the eyes while both are open.
+                const float a = st.off_init ? follow(dt, 0.3f) : 1.0f;
+                st.off_x += (*xl - *xr - st.off_x) * a;
+                st.off_y += (*yl - *yr - st.off_y) * a;
+                st.off_init = true;
+            } else if (!l_open && r_open) {
+                *xl = *xr + st.off_x;
+                *yl = *yr + st.off_y;
+            } else if (l_open && !r_open) {
+                *xr = *xl - st.off_x;
+                *yr = *yl - st.off_y;
+            }
         }
-        if (hidden.count(name))
-            continue;
-        const auto m = maps.find(name);
-        Signal src;
-        if (m == maps.end() || !read_source(*m->second, raw, index, src)) {
-            Output o{name, s, s, Trace{}, false};
-            o.trace.source = o.trace.normalized = o.trace.deadzoned = o.trace.curved = o.trace.gained =
-                o.trace.output = o.trace.smoothed = o.trace.final = s.value;
-            out.push_back(std::move(o));
-            continue;
+        switch (L.gaze) {
+        case GazeLink::Independent:
+            break;
+        case GazeLink::DominantLeft:
+            *xr = *xl;
+            *yr = *yl;
+            break;
+        case GazeLink::DominantRight:
+            *xl = *xr;
+            *yl = *yr;
+            break;
+        case GazeLink::Vergence:
+        case GazeLink::Cyclopean: {
+            const float mid = (*xl + *xr) / 2;
+            float v = 0;
+            if (L.gaze == GazeLink::Vergence) {
+                // Inward turn: the left eye looks right of the right eye. Outward turn (divergence) is noise.
+                const float measured = std::clamp((*xl - *xr) / 2 * L.vergence_gain, 0.0f, L.vergence_max);
+                st.verg = st.verg_init ? st.verg + (measured - st.verg) * follow(dt, L.vergence_smooth_s) : measured;
+                st.verg_init = true;
+                v = st.verg;
+            }
+            *xl = mid + v;
+            *xr = mid - v;
+            if (L.shared_vertical) {
+                float y;
+                if (open_l < L.closed_below && open_r < L.closed_below && st.y_init)
+                    y = st.last_y;   // Both eyes closed: hold.
+                else
+                    y = (*yl * open_l + *yr * open_r) / std::max(open_l + open_r, 1e-3f);
+                st.last_y = y;
+                st.y_init = true;
+                *yl = *yr = y;
+            }
+            break;
         }
-        out.push_back(map_one(*m->second, src));
+        }
+        for (float *g : {xl, yl, xr, yr})
+            *g = std::clamp(*g, -1.0f, 1.0f);
     }
-    // Virtual outputs: targets that are not raw signals.
-    for (const auto &p : profile_.params) {
-        if (index.count(p.target) || hidden.count(p.target))
-            continue;
-        Signal src;
-        if (read_source(p, raw, index, src))
-            out.push_back(map_one(p, src));
-    }
+    if (traces)
+        for (int s = 0; s < Plan::kEyeSlots; s++)
+            if (eye[s] >= 0)
+                traces[eye[s]].final = mapped[eye[s]].value;
+}
+
+void Engine::process(const ExpressionState::Snapshot &raw, uint64_t now_ns, std::vector<Output> &out) {
+    compile(raw.names);
+    const size_t n = output_count();
+    std::vector<Signal> mapped(n), source(n);
+    std::vector<Trace> traces(n);
+    run(raw.signals.data(), raw.signals.size(), now_ns, mapped.data(), source.data(), traces.data());
+    out.clear();
+    out.reserve(n);
+    for (size_t i = 0; i < n; i++)
+        out.push_back(Output{plan_->out_names[i], source[i], mapped[i], traces[i], plan_->items[i].map != nullptr});
 }
 
 void Engine::calibrate_begin(const std::vector<std::string> &targets) {
@@ -272,14 +542,24 @@ void Engine::calibrate_begin(const std::vector<std::string> &targets) {
             list.push_back(m.target);
     for (const auto &t : list)
         if (!t.empty() && !detail::is_internal(t))
-            calib_[t] = CalibrationResult{t, 0, 0, 0};
+            calib_[t].r.target = t;
     calibrating_ = true;
+    dirty_ = true;   // The plan points at the calibration entries.
 }
 
 std::vector<Engine::CalibrationResult> Engine::calibration() const {
     std::vector<CalibrationResult> out;
-    for (const auto &[t, c] : calib_)
+    for (const auto &[t, a] : calib_) {
+        CalibrationResult c = a.r;
+        std::vector<float> s = a.samples;
+        std::sort(s.begin(), s.end());
+        c.p5 = percentile_of(s, 5);
+        c.p20 = percentile_of(s, 20);
+        c.p50 = percentile_of(s, 50);
+        c.p80 = percentile_of(s, 80);
+        c.p95 = percentile_of(s, 95);
         out.push_back(c);
+    }
     return out;
 }
 
@@ -287,11 +567,15 @@ std::vector<Engine::CalibrationResult> Engine::calibrate_end(bool apply) {
     auto results = calibration();
     calibrating_ = false;
     calib_.clear();
+    dirty_ = true;
     if (!apply)
         return results;
     Profile p = profile_;
     for (const auto &c : results) {
-        if (c.samples < 2 || c.max - c.min < detail::kMinCalibrationSpan)
+        // p5..p95 ignores blinks and glitches; with few samples the plain range is all there is.
+        const bool robust = c.samples >= 20;
+        const float lo = robust ? c.p5 : c.min, hi = robust ? c.p95 : c.max;
+        if (c.samples < 2 || hi - lo < detail::kMinCalibrationSpan)
             continue;
         auto it = std::find_if(p.params.begin(), p.params.end(), [&](const ParamMap &m) { return m.target == c.target; });
         if (it == p.params.end()) {
@@ -300,8 +584,11 @@ std::vector<Engine::CalibrationResult> Engine::calibrate_end(bool apply) {
         }
         // Keep the direction of a reversed range.
         const bool reversed = it->in_min > it->in_max;
-        it->in_min = reversed ? c.max : c.min;
-        it->in_max = reversed ? c.min : c.max;
+        it->in_min = reversed ? hi : lo;
+        it->in_max = reversed ? lo : hi;
+        // A centre outside the new range would fold the mapping; drop it.
+        if (it->use_center && (it->in_center <= std::min(lo, hi) || it->in_center >= std::max(lo, hi)))
+            it->use_center = false;
     }
     set_profile(std::move(p));
     return results;
