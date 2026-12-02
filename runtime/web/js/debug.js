@@ -17,7 +17,68 @@
         B.$('dbg-log-filter').addEventListener('input', renderLogs);
         B.poll('debug', loadStats, 2000);
         B.poll('debug', loadLogs, 2000);
+        B.poll('debug', loadModels, 2000);
+        B.$('model-reload').onclick = () => loadModels(true);
+        B.$('model-apply').onclick = applyModel;
     };
+
+    // The face model: built-in or a custom .onnx / .pte from the models folder on the headset.
+    let modelsSeen = '';
+    async function loadModels(force) {
+        let r;
+        try { r = await B.get('api/models'); } catch (e) { B.$('model-panel').classList.add('hidden'); return; }
+        B.$('model-panel').classList.remove('hidden');
+        const face = r.face || {};
+        const sel = B.$('model-file');
+        const names = (r.files || []).map((f) => f.name).join('\n');
+        if (force || names !== modelsSeen) {
+            modelsSeen = names;
+            sel.textContent = '';
+            for (const f of r.files || [])
+                sel.append(B.el('option', { value: f.name, selected: f.name === face.custom_model },
+                    `${f.name} (${(f.size / 1048576).toFixed(1)} MB${f.description ? ', described' : ''})`));
+            if (!(r.files || []).length) sel.append(B.el('option', { value: '' }, 'no models in the folder'));
+        }
+        if (!document.activeElement || !document.activeElement.name || document.activeElement.name !== 'model-src') {
+            B.$('model-builtin').checked = face.model_source !== 'custom';
+            B.$('model-custom').checked = face.model_source === 'custom';
+        }
+        const rows = [
+            ['Running', face.active ? `${face.active === 'custom' ? 'custom' : 'built-in'}: ${face.model} (${face.backend})` : 'no face pipeline'],
+            ['Input', face.input ? JSON.stringify(face.input) : '-'],
+            ['Values', face.outputs !== undefined ? `${face.outputs} (${face.signals} signals)` : '-'],
+            ['State', face.pending ? 'switching on the next camera frame…' : face.error ? 'last switch failed' : 'ok'],
+            ['Error', face.error || '-'],
+            ['ONNX Runtime', r.onnx.available ? `available (${r.onnx.version})` : `not available: ${r.onnx.error}`],
+        ];
+        const tb = B.$('model-status');
+        tb.textContent = '';
+        for (const [k, v] of rows)
+            tb.append(B.el('tr', {}, B.el('td', { class: 'muted' }, k), B.el('td', { class: k === 'Error' && face.error ? 'mono log-err' : 'mono' }, v)));
+        B.$('model-help').textContent = '';
+        B.$('model-help').append(
+            B.el('p', { style: { margin: '0 0 6px' } }, 'Copy .onnx or .pte models to this folder on the headset:'),
+            B.el('pre', { class: 'box' }, `scp my_face.onnx frame:${r.dir}/`),
+            B.el('p', { style: { margin: '6px 0' } }, 'A model with the Baballonia contract ([1,1,224,224] grayscale in 0..1 → 45 blendshapes) needs nothing else. ' +
+                'Any other model needs a description next to it with the same name and .json, e.g. my_face.json:'),
+            B.el('pre', { class: 'box' }, JSON.stringify({ input: { layout: 'nchw', scale: 0.00392157, mean: [0], std: [1], size: [224, 224] },
+                output_index: 0, outputs: ['jawOpen', 'mouthFunnel', '...'], activation: 'none', output_scale: 1, output_offset: 0 }, null, 1)),
+            B.el('p', { style: { margin: '6px 0 0' } }, 'Outputs can be new signal names (they show up in Remap and the OSC router); an empty name drops that value. ' +
+                'A model that fails to load leaves the current one running; the error shows here and in the log.'));
+    }
+
+    async function applyModel() {
+        const custom = B.$('model-custom').checked, file = B.$('model-file').value;
+        try {
+            if (custom) {
+                if (!file) { B.toast('Copy a model to the models folder first', true); return; }
+                await B.api('POST', 'api/settings', { id: '/pipelines/face/custom_model', value: file });
+            }
+            await B.api('POST', 'api/settings', { id: '/pipelines/face/model_source', value: custom ? 'custom' : 'builtin' });
+            B.toast(custom ? `Switching to ${file}` : 'Switching to the built-in model');
+        } catch (e) { B.fail(e); }
+        setTimeout(() => loadModels(true), 600);
+    }
 
     P.show = () => {
         B.$('dbg-settings-panel').classList.toggle('hidden', !B.info.features.settings);

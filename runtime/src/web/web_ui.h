@@ -34,6 +34,8 @@
 //   GET  /api/logs?n=200           recent log lines, if the runtime gives a log source
 //   GET  /api/settings             a list of live settings (id, label, value, options) from the runtime
 //   POST /api/settings             {"id": "/pipelines/eye/combine_widen", "value": ...} -> applies a live setting
+//   GET  /api/models               the custom face models in models_dir, ONNX Runtime availability and the face
+//                                  pipeline's model status (select one with /api/settings: /pipelines/face/...)
 //
 // Errors are JSON {"error": "..."}: 404 for an unknown endpoint, 503 when the runtime did not give the dependency
 // (the UI then hides the feature), 400 for a bad body, 401 for a missing or wrong token. Static files need no token.
@@ -50,6 +52,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -118,6 +121,7 @@ struct WebDeps {
     std::function<std::string(const std::string &id, const nlohmann::json &value)> apply_setting;
     std::function<std::vector<std::string>(size_t n)> recent_logs;
     std::function<nlohmann::json()> runtime_status;   // Extra fields for /api/info (sources, pipelines, rates).
+    std::filesystem::path models_dir;   // Custom face models for /api/models ("" = no model list).
 };
 
 struct WebOptions {

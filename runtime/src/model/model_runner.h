@@ -37,6 +37,10 @@ public:
     virtual std::span<const TensorSpec> inputs() const = 0;
     virtual std::span<const TensorSpec> outputs() const = 0;
     virtual bool run(std::span<const TensorView> in, std::span<TensorView> out) = 0;
+    // For a model with dynamic dimensions (0 or less in inputs()): fixes the input shapes that run() will use and
+    // updates the output shapes to match (a model with fixed shapes needs nothing). A TensorView passed to run()
+    // carries its own shape, so a caller can also run a resolved shape without this.
+    virtual bool resolve(std::span<const std::vector<int64_t>> input_shapes) { return true; }
 };
 
 }

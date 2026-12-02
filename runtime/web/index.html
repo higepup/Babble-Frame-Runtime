@@ -196,6 +196,21 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
     <canvas id="dbg-graph" height="300"></canvas>
     <p class="muted" style="margin:4px 0 0">Solid = mapped, dashed = raw.</p>
   </div>
+  <div class="panel hidden" id="model-panel">
+    <h2>Face model <span class="spacer"></span><button id="model-reload" class="small">Refresh</button></h2>
+    <div class="grid2">
+      <div>
+        <div class="row" style="margin-bottom:8px">
+          <label class="check"><input type="radio" name="model-src" id="model-builtin" value="builtin"> Built-in</label>
+          <label class="check"><input type="radio" name="model-src" id="model-custom" value="custom"> Custom</label>
+          <select id="model-file" style="min-width:200px"></select>
+          <button id="model-apply" class="primary">Use</button>
+        </div>
+        <div class="tablewrap"><table><tbody id="model-status"></tbody></table></div>
+      </div>
+      <div class="muted" id="model-help"></div>
+    </div>
+  </div>
   <div class="grid2">
     <div class="panel" id="dbg-settings-panel">
       <h2>Live settings <span class="spacer"></span><button id="dbg-settings-reload" class="small">Reload</button></h2>

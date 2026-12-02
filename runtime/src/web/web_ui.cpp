@@ -3,6 +3,7 @@
 #include "core/clock.h"
 #include "core/log.h"
 #include "core/metrics.h"
+#include "model/onnx_runner.h"
 #include "osc_router/osc_router.h"
 #include "remap/remap.h"
 #include "state/expression_state.h"
@@ -507,6 +508,41 @@ bool WebUi::Impl::handle_api(Conn &c, const Request &r) {
         if (!deps.recent_logs)
             return unavailable(c, r, "the log");
         return reply_json(c, r, 200, {{"lines", deps.recent_logs(size_t(int_param(r, "n", 200, 1, 5000)))}});
+    }
+    if (p == "/api/models") {
+        if (!get)
+            return method_not_allowed();
+        if (deps.models_dir.empty())
+            return unavailable(c, r, "custom models");
+        json files = json::array();
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(deps.models_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto &path = it->path();
+            std::string ext = path.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+            if ((ext != ".onnx" && ext != ".pte") || !it->is_regular_file(ec))
+                continue;
+            std::filesystem::path side = path;
+            side.replace_extension(".json");
+            files.push_back({{"name", path.filename().string()},
+                             {"type", ext == ".onnx" ? "onnx" : "pte"},
+                             {"size", it->file_size(ec)},
+                             {"description", std::filesystem::is_regular_file(side, ec)}});
+        }
+        std::sort(files.begin(), files.end(), [](const json &a, const json &b) { return a["name"] < b["name"]; });
+        std::string why, version;
+        const bool onnx = OnnxRunner::available(&why, &version);
+        json face = nullptr;
+        if (deps.runtime_status) {
+            const json st = deps.runtime_status();
+            if (st.contains("pipelines") && st["pipelines"].contains("face"))
+                face = st["pipelines"]["face"].value("info", json());
+        }
+        return reply_json(c, r, 200,
+                          {{"dir", deps.models_dir.string()},
+                           {"files", files},
+                           {"onnx", {{"available", onnx}, {"version", version}, {"error", onnx ? "" : why}}},
+                           {"face", face}});
     }
     if (p == "/api/settings") {
         if (get) {
