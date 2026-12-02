@@ -2,8 +2,8 @@
 
 # Babble Frame Runtime
 
-Eye and mouth expression tracking that runs on the Steam Frame itself, sent to VRCFaceTracking, VRChat or any OSC
-app. This fork of [Project-Babble/Babble-Frame-Runtime](https://github.com/Project-Babble/Babble-Frame-Runtime)
+Eye and mouth expression tracking that runs on the Steam Frame itself, sent to VRChat, Resonite, VRCFaceTracking
+or any OSC app. This fork of [Project-Babble/Babble-Frame-Runtime](https://github.com/Project-Babble/Babble-Frame-Runtime)
 adds a tuning suite: a web UI and in-VR tools for remapping, eye linking, OSC routing, custom face models and
 personal face training.
 
@@ -17,9 +17,18 @@ On the Steam Frame, switch to Desktop Mode, open Konsole and paste:
 curl -fsSL https://raw.githubusercontent.com/higepup/Babble-Frame-Runtime/feature/tuning-suite/tools/get.sh | BABBLE_REPO=higepup/Babble-Frame-Runtime bash
 ```
 
-It installs the newest release in your home folder, replacing any other Babble install, and restarts SteamVR. On
-the PC, VRCFaceTracking needs the
-[Baballonia module](https://raw.githubusercontent.com/Project-Babble/Babble-Frame-Runtime/refs/heads/main/VRCFaceTracking.Baballonia_v4.0.0.zip).
+It installs the newest release in your home folder, replacing any other Babble install, and restarts SteamVR.
+Then choose where the tracking goes:
+
+- **VRChat:** turn on **VRChat Native** (Babble tab → Outputs). It sends straight into VRChat's own face tracking,
+  with nothing to install on the PC.
+- **Resonite and other OSC apps:** turn on the Resonite routes in the web UI's OSC page. They send plain values at
+  `/babble/face/…` and `/babble/eye/…` for Resonite's OSC receivers.
+- **VRCFaceTracking** (on by default): only needed for VRChat avatars with custom VRCFT face tracking parameters.
+  Install the
+  [Baballonia module](https://raw.githubusercontent.com/Project-Babble/Babble-Frame-Runtime/refs/heads/main/VRCFaceTracking.Baballonia_v4.0.0.zip)
+  in VRCFaceTracking on the PC.
+
 Updates, uninstalling and installer options: [Installing](https://github.com/higepup/Babble-Frame-Runtime/wiki/Installing).
 
 ## Build
