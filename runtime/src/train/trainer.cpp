@@ -284,11 +284,60 @@ struct Trainer::Impl {
     std::string cnn_text, cnn_model;
     std::string message;
 
-    // Speaks through speech-dispatcher on the headset if it is there; spd-say queues the text and returns at once.
-    void speak(const std::string &text) const {
-        static const bool have = Process::find_in_path("spd-say").has_value();
-        if (have && deps.speak)
-            Process::run({"spd-say", "--", text}, nullptr, nullptr, 1000);
+    // Audio cues on the headset (it has no text-to-speech voice): short tones played with pw-play, which returns
+    // at once while the sound plays. The text of each step shows on the Train page.
+    std::unique_ptr<Process> sound;
+    void cue(const char *name) {
+        static const bool have = Process::find_in_path("pw-play").has_value();
+        if (!have || !deps.speak)
+            return;
+        const fs::path wav = deps.data_dir / "training" / "sounds" / (std::string(name) + ".wav");
+        if (!fs::exists(wav))
+            return;
+        sound = std::make_unique<Process>();   // Replacing the last one stops a sound that still plays.
+        if (!sound->spawn({"pw-play", wav.string()}, Process::Options{}))
+            sound.reset();
+    }
+    // Writes the cue sounds once: 16-bit mono WAV files of sine tones with soft edges.
+    void write_sounds() const {
+        const fs::path dir = deps.data_dir / "training" / "sounds";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const auto tones = [&](const char *name, std::vector<std::pair<double, double>> parts) {   // (Hz, s), 0 Hz = pause
+            const fs::path p = dir / (std::string(name) + ".wav");
+            if (fs::exists(p))
+                return;
+            const int rate = 22050;
+            std::vector<int16_t> pcm;
+            for (const auto &[hz, secs] : parts) {
+                const size_t n = size_t(secs * rate);
+                for (size_t i = 0; i < n; i++) {
+                    const double edge = std::min({1.0, double(i) / 300.0, double(n - i) / 300.0});
+                    pcm.push_back(hz > 0 ? int16_t(9000 * edge * std::sin(2 * M_PI * hz * double(i) / rate)) : 0);
+                }
+            }
+            const uint32_t data = uint32_t(pcm.size() * 2);
+            std::ofstream f(p, std::ios::binary);
+            const auto u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char *>(&v), 4); };
+            const auto u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char *>(&v), 2); };
+            f.write("RIFF", 4);
+            u32(36 + data);
+            f.write("WAVEfmt ", 8);
+            u32(16);
+            u16(1);
+            u16(1);
+            u32(rate);
+            u32(rate * 2);
+            u16(2);
+            u16(16);
+            f.write("data", 4);
+            u32(data);
+            f.write(reinterpret_cast<const char *>(pcm.data()), data);
+        };
+        tones("prep", {{523, 0.09}, {0, 0.06}, {523, 0.09}});
+        tones("now", {{988, 0.16}});
+        tones("relax", {{659, 0.14}});
+        tones("done", {{523, 0.1}, {659, 0.1}, {784, 0.18}});
     }
 
     void refresh_steps() {
@@ -405,7 +454,7 @@ struct Trainer::Impl {
             queue_pos = 0;
             if (message.empty() || message.find("not kept") == std::string::npos)
                 message = "Recording done";
-            speak("Done.");
+            cue("done");
         }
     }
 
@@ -437,6 +486,8 @@ struct Trainer::Impl {
 Trainer::Trainer(TrainerDeps deps) : impl_(std::make_unique<Impl>()), routine_(default_routine()) {
     impl_->deps = std::move(deps);
     impl_->routine = &routine_;
+    if (impl_->deps.speak)
+        impl_->write_sounds();
 }
 
 Trainer::~Trainer() { stop(); }
@@ -663,11 +714,11 @@ void Trainer::tick(uint64_t now) {
                 const Status::Phase p = im.phase_at(now, nullptr, nullptr);
                 if (p != im.spoken) {
                     if (p == Status::Phase::Prep)
-                        say = "Next: " + im.step->instruction;
+                        say = "prep";
                     else if (p == Status::Phase::Ramp)
-                        say = "Now";
+                        say = "now";
                     else if (p == Status::Phase::Release)
-                        say = "Relax";
+                        say = "relax";
                     im.spoken = p;
                 }
             }
@@ -714,7 +765,7 @@ void Trainer::tick(uint64_t now) {
         }
     }
     if (!say.empty())
-        impl_->speak(say);
+        impl_->cue(say.c_str());
 }
 
 Status Trainer::status() const {
