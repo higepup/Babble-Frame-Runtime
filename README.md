@@ -22,8 +22,9 @@ Then choose where the tracking goes:
 
 - **VRChat:** turn on **VRChat Native** (Babble tab → Outputs). It sends straight into VRChat's own face tracking,
   with nothing to install on the PC.
-- **Resonite and other OSC apps:** turn on the Resonite routes in the web UI's OSC page. They send plain values at
-  `/babble/face/…` and `/babble/eye/…` for Resonite's OSC receivers.
+- **Resonite:** turn on **Babble OSC** (Babble tab → Outputs, port 8888) and add `-ForceBabble` to Resonite's
+  launch options. Resonite's built-in Babble driver reads the eyes and face, with nothing to install on the PC.
+- **Other OSC apps:** the web UI's OSC page sends any signal to any host and port, in several layouts.
 - **VRCFaceTracking** (on by default): only needed for VRChat avatars with custom VRCFT face tracking parameters.
   Install the
   [Baballonia module](https://raw.githubusercontent.com/Project-Babble/Babble-Frame-Runtime/refs/heads/main/VRCFaceTracking.Baballonia_v4.0.0.zip)
