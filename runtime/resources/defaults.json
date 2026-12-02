@@ -346,7 +346,7 @@
   "web": {
     "enabled": true,
     "thread": "web",
-    "bind": "0.0.0.0",
+    "bind": "127.0.0.1",
     "port": 8099,
     "token": "",
     "max_clients": 16,

@@ -147,14 +147,8 @@ After later builds, restart only the runtime (the driver starts the new one; Ste
 babble restart                     # or: ssh frame pkill -TERM -x babble-runtime
 ```
 
-Before opening the tuning UI the first time, keep it off the network (see
-[tuning-suite.md](tuning-suite.md#opening-the-tuning-web-ui)):
-
-```sh
-ssh frame
-cat ~/.config/babble-frame-runtime/config.json      # if it exists, add the "web" key to it by hand instead
-echo '{"web": {"bind": "127.0.0.1"}}' > ~/.config/babble-frame-runtime/config.json
-```
+The tuning UI listens only on the headset itself by default; open it through the SSH tunnel with `babble ui` (see
+[tuning-suite.md](tuning-suite.md#opening-the-tuning-web-ui) for opening it to the network instead).
 
 **Back to the release build**: on the headset, run the install command from the [README](../README.md#install).
 
