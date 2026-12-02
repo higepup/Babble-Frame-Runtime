@@ -1,25 +1,440 @@
-// Host simulator (scaffold). The integration step wires in RemapStage, RouterSink and WebUi.
+// Host simulator: fake eye and face tracking values and camera frames, run through the remap stage, the OSC router
+// and the tuning web UI, so the UI can be developed and tried on a PC.
+//
+//   babble_sim [--port 8099] [--bind 0.0.0.0] [--static-dir runtime/web] [--config-dir DIR] [--osc-host 127.0.0.1]
+//              [--token T] [--listen 9001]
 #include "core/clock.h"
+#include "core/log.h"
+#include "core/metrics.h"
+#include "core/threading.h"
+#include "osc_router/osc_router.h"
+#include "remap/remap.h"
 #include "state/expression_state.h"
+#include "web/web_ui.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
-int main() {
-    babble::ExpressionState raw;
-    std::vector<babble::SignalId> ids;
-    for (const char *n : {"jawOpen", "mouthSmileLeft", "LeftEyeLid", "LeftEyeX"})
-        ids.push_back(raw.add_signal(n));
-    std::vector<std::pair<babble::SignalId, babble::Signal>> batch;
-    const uint64_t now = babble::mono_ns();
-    for (size_t i = 0; i < ids.size(); i++)
-        batch.push_back({ids[i], {float(0.5 + 0.5 * std::sin(double(i))), 1, now}});
-    raw.update(batch);
-    auto snap = raw.snapshot();
-    for (size_t i = 0; i < snap.names.size(); i++)
-        std::printf("%s = %.3f\n", snap.names[i].c_str(), snap.signals[i].value);
+namespace {
+
+using namespace babble;
+using json = nlohmann::json;
+
+const log::Logger LOG("sim");
+std::atomic<bool> g_stop{false};
+
+void on_signal(int) { g_stop = true; }
+
+constexpr const char *kFace[] = {
+    "cheekPuffLeft",   "cheekPuffRight",   "cheekSuckLeft",     "cheekSuckRight",     "jawOpen",
+    "jawForward",      "jawLeft",          "jawRight",          "noseSneerLeft",      "noseSneerRight",
+    "mouthFunnel",     "mouthPucker",      "mouthLeft",         "mouthRight",         "mouthRollUpper",
+    "mouthRollLower",  "mouthShrugUpper",  "mouthShrugLower",   "mouthClose",         "mouthSmileLeft",
+    "mouthSmileRight", "mouthFrownLeft",   "mouthFrownRight",   "mouthDimpleLeft",    "mouthDimpleRight",
+    "mouthUpperUpLeft", "mouthUpperUpRight", "mouthLowerDownLeft", "mouthLowerDownRight", "mouthPressLeft",
+    "mouthPressRight", "mouthStretchLeft", "mouthStretchRight", "tongueOut",          "tongueUp",
+    "tongueDown",      "tongueLeft",       "tongueRight",       "tongueRoll",         "tongueBendDown",
+    "tongueCurlUp",    "tongueSquish",     "tongueFlat",        "tongueTwistLeft",    "tongueTwistRight",
+};
+constexpr const char *kEye[] = {
+    "LeftEyeX",  "LeftEyeY",  "LeftEyeLid",  "LeftEyeWiden",  "LeftEyeSquint",  "LeftEyeDilation",
+    "RightEyeX", "RightEyeY", "RightEyeLid", "RightEyeWiden", "RightEyeSquint", "RightEyeDilation",
+    "_LeftEyeLidRaw", "_RightEyeLidRaw",
+};
+
+// Live settings that the UI can change.
+struct SimSettings {
+    std::mutex mutex;
+    double speed = 1.0;
+    bool talking = true, blinking = true;
+    double noise = 0.02;
+};
+
+// Smooth pseudo-random motion: a sum of sines with random phases.
+struct Wobble {
+    double f[3], p[3];
+    explicit Wobble(std::mt19937 &rng) {
+        std::uniform_real_distribution<double> fd(0.05, 0.6), pd(0, 6.283);
+        for (int i = 0; i < 3; i++) {
+            f[i] = fd(rng);
+            p[i] = pd(rng);
+        }
+    }
+    double operator()(double t) const {   // Roughly 0..1.
+        return 0.5 + (std::sin(t * f[0] * 6.283 + p[0]) + std::sin(t * f[1] * 6.283 + p[1]) * 0.6 +
+                      std::sin(t * f[2] * 6.283 + p[2]) * 0.3) / 3.8;
+    }
+};
+
+class Face {
+public:
+    explicit Face(std::mt19937 &rng) : rng_(rng) {
+        for (size_t i = 0; i < std::size(kFace); i++)
+            wobble_.emplace_back(rng_);
+    }
+
+    // Advances the model by dt seconds and writes all values.
+    void step(double t, double dt, const SimSettings &s, std::map<std::string, float> &out) {
+        std::uniform_real_distribution<double> u(0, 1);
+        std::normal_distribution<double> n(0, 1);
+        // Blinks.
+        if (s.blinking && t >= next_blink_) {
+            blink_t_ = t;
+            next_blink_ = t + 1.5 + u(rng_) * 4.5;
+        }
+        const double bp = (t - blink_t_) / 0.16;
+        const double blink = bp >= 0 && bp < 1 ? std::sin(bp * 3.14159) : 0;
+        // Saccades to a new gaze target.
+        if (t >= next_saccade_) {
+            gx_target_ = (u(rng_) - 0.5) * 1.2;
+            gy_target_ = (u(rng_) - 0.5) * 0.8;
+            next_saccade_ = t + 0.4 + u(rng_) * 2.0;
+        }
+        const double k = 1 - std::exp(-dt * 25);
+        gx_ += (gx_target_ - gx_) * k;
+        gy_ += (gy_target_ - gy_) * k;
+        // Talking in bursts with syllables at about 4 Hz.
+        if (t >= next_talk_switch_) {
+            talking_ = s.talking && u(rng_) < 0.6;
+            next_talk_switch_ = t + 1.5 + u(rng_) * 3.5;
+        }
+        talk_env_ += ((talking_ ? 1.0 : 0.0) - talk_env_) * (1 - std::exp(-dt * 4));
+        const double syll = std::pow(std::abs(std::sin(t * 12.5 + std::sin(t * 3.1) * 2)), 1.5);
+        // Smiles come in episodes.
+        if (t >= next_smile_switch_) {
+            smile_target_ = u(rng_) < 0.4 ? 0.5 + u(rng_) * 0.5 : u(rng_) * 0.15;
+            next_smile_switch_ = t + 2 + u(rng_) * 5;
+        }
+        smile_ += (smile_target_ - smile_) * (1 - std::exp(-dt * 3));
+        surprise_ = std::max(0.0, surprise_ - dt * 0.8);
+        if (u(rng_) < dt * 0.05)
+            surprise_ = 1;
+
+        auto noise = [&] { return n(rng_) * s.noise; };
+        auto clamp01 = [](double v) { return float(std::clamp(v, 0.0, 1.0)); };
+        for (size_t i = 0; i < std::size(kFace); i++)
+            out[kFace[i]] = clamp01(std::pow(wobble_[i](t), 3) * 0.12 + noise() * 0.5);
+        const double jaw = talk_env_ * syll * 0.65 + surprise_ * 0.3;
+        out["jawOpen"] = clamp01(jaw + noise());
+        out["mouthClose"] = clamp01(talk_env_ * (1 - syll) * 0.25 + noise() * 0.5);
+        out["mouthSmileLeft"] = clamp01(smile_ + noise());
+        out["mouthSmileRight"] = clamp01(smile_ * 0.9 + noise());
+        out["mouthStretchLeft"] = clamp01(smile_ * 0.3 + noise() * 0.5);
+        out["mouthStretchRight"] = clamp01(smile_ * 0.3 + noise() * 0.5);
+        out["cheekPuffLeft"] = out["cheekPuffRight"] = clamp01(std::pow(wobble_[0](t * 0.5), 8) * 1.5);
+        out["mouthFunnel"] = clamp01(talk_env_ * std::pow(std::abs(std::sin(t * 3.7)), 6) * 0.6 + noise() * 0.5);
+        out["mouthPucker"] = clamp01(talk_env_ * std::pow(std::abs(std::sin(t * 2.3)), 8) * 0.5 + noise() * 0.5);
+        out["mouthLowerDownLeft"] = out["mouthLowerDownRight"] = clamp01(jaw * 0.4 + noise() * 0.5);
+        out["mouthUpperUpLeft"] = out["mouthUpperUpRight"] = clamp01(jaw * 0.2 + smile_ * 0.2 + noise() * 0.5);
+        out["tongueOut"] = clamp01(std::pow(wobble_[5](t * 0.3), 12) * 2);
+
+        // Eyes.
+        const double open = 0.78 + surprise_ * 0.2 - smile_ * 0.15;
+        const double lid = std::clamp(open * (1 - blink), 0.0, 1.0);
+        for (int e = 0; e < 2; e++) {
+            const std::string side = e == 0 ? "Left" : "Right";
+            const double verg = e == 0 ? 0.03 : -0.03;
+            out[side + "EyeX"] = float(std::clamp(gx_ + verg + noise() * 0.5, -1.0, 1.0));
+            out[side + "EyeY"] = float(std::clamp(gy_ + noise() * 0.5, -1.0, 1.0));
+            out[side + "EyeLid"] = clamp01(lid + noise() * 0.5);
+            out["_" + side + "EyeLidRaw"] = clamp01(lid * 0.9 + 0.05 + noise() * 2);
+            out[side + "EyeWiden"] = clamp01(surprise_ * 0.8 + noise() * 0.3);
+            out[side + "EyeSquint"] = clamp01(smile_ * 0.5 + noise() * 0.3);
+            out[side + "EyeDilation"] = clamp01(0.5 + 0.15 * std::sin(t * 0.21) + noise() * 0.2);
+        }
+    }
+
+private:
+    std::mt19937 &rng_;
+    std::vector<Wobble> wobble_;
+    double next_blink_ = 1, blink_t_ = -10, next_saccade_ = 0, gx_ = 0, gy_ = 0, gx_target_ = 0, gy_target_ = 0;
+    double next_talk_switch_ = 0, talk_env_ = 0, next_smile_switch_ = 0, smile_ = 0, smile_target_ = 0;
+    double surprise_ = 0;
+    bool talking_ = false;
+};
+
+// Draws a fake IR eye image: a gradient, the eye opening, the iris and the pupil at the gaze position.
+void draw_eye(std::vector<uint8_t> &img, int w, int h, float gx, float gy, float lid, float dilation, uint32_t seed) {
+    std::minstd_rand r(seed);
+    const double cx = w / 2.0, cy = h / 2.0;
+    const double ex = w * 0.38, ey = h * 0.26 * std::max(0.02f, lid);
+    const double px = cx + gx * w * 0.22, py = cy - gy * h * 0.16;
+    const double iris = w * 0.13, pupil = iris * (0.3 + 0.4 * dilation);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            double v = 60 + 50.0 * y / h + 20.0 * x / w;                         // Skin.
+            const double dx = (x - cx) / ex, dy = (y - cy) / ey;
+            if (dx * dx + dy * dy < 1) {
+                v = 200;                                                        // Sclera.
+                const double d = std::hypot(x - px, y - py);
+                if (d < iris)
+                    v = 110 - 30 * d / iris;
+                if (d < pupil)
+                    v = 15;
+                if (std::hypot(x - px + pupil * 0.4, y - py + pupil * 0.4) < pupil * 0.25)
+                    v = 250;                                                    // The glint.
+            } else if (std::abs(dx * dx + dy * dy - 1) < 0.08) {
+                v = 40;                                                         // Lash line.
+            }
+            v += int(r() % 9) - 4;
+            img[size_t(y) * w + x] = uint8_t(std::clamp(v, 0.0, 255.0));
+        }
+}
+
+// Draws a fake lower-face image: a chin gradient and a mouth that opens and smiles.
+void draw_face(std::vector<uint8_t> &img, int w, int h, float jaw, float smile_l, float smile_r, float pucker,
+               uint32_t seed) {
+    std::minstd_rand r(seed);
+    const double cx = w / 2.0, cy = h * 0.45;
+    const double mw = w * (0.22 + 0.08 * (smile_l + smile_r) - 0.08 * pucker), mh = h * (0.02 + 0.22 * jaw);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const double dc = std::hypot((x - cx) / (w * 0.6), (y - h * 0.4) / (h * 0.7));
+            double v = 170 - 90 * dc;
+            const double t = (x - cx) / mw;
+            if (std::abs(t) < 1) {
+                const double side = t < 0 ? smile_l : smile_r;
+                const double curve = -side * 0.12 * h * t * t;   // Smiling lifts the corners.
+                const double half = mh * std::sqrt(1 - t * t) + 2;
+                const double dy = y - (cy + curve);
+                if (std::abs(dy) < half)
+                    v = jaw > 0.1 && std::abs(dy) < half - 3 ? 25 : 90;
+            }
+            v += int(r() % 11) - 5;
+            img[size_t(y) * w + x] = uint8_t(std::clamp(v, 0.0, 255.0));
+        }
+}
+
+json demo_profile() {
+    remap::Profile p;
+    p.name = "default";
+    auto jaw = remap::default_for("jawOpen");
+    jaw.curve = remap::Curve::Gamma;
+    jaw.curve_amount = 0.8f;
+    jaw.gain = 1.2f;
+    auto lid = remap::default_for("LeftEyeLid");
+    lid.deadzone = 0.1f;
+    lid.ceiling = 0.85f;
+    lid.smoothing = remap::Smoothing::Ema;
+    lid.ema_alpha = 0.6f;
+    auto smile = remap::default_for("mouthSmileLeft");
+    smile.curve = remap::Curve::Points;
+    smile.points = {{0.3f, 0.1f}, {0.7f, 0.9f}};
+    p.params = {jaw, lid, smile};
+    return remap::to_json(p);
+}
+
+}
+
+int main(int argc, char **argv) {
+    web::WebOptions opt;
+    opt.port = 8099;
+    std::string config_dir = (std::filesystem::temp_directory_path() / "babble_sim").string();
+    std::string osc_host = "127.0.0.1";
+    int listen_port = 9001;
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "%s needs a value\n", a.c_str());
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--port")
+            opt.port = std::atoi(next().c_str());
+        else if (a == "--bind")
+            opt.bind = next();
+        else if (a == "--static-dir")
+            opt.static_dir = next();
+        else if (a == "--config-dir")
+            config_dir = next();
+        else if (a == "--osc-host")
+            osc_host = next();
+        else if (a == "--token")
+            opt.token = next();
+        else if (a == "--listen")
+            listen_port = std::atoi(next().c_str());
+        else {
+            std::fprintf(stderr,
+                         "usage: babble_sim [--port N] [--bind ADDR] [--static-dir DIR] [--config-dir DIR] "
+                         "[--osc-host IP] [--token T] [--listen UDP_PORT|0]\n");
+            return a == "--help" || a == "-h" ? 0 : 2;
+        }
+    }
+    log::mirror_stderr(true);
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+
+    ExpressionState raw, mapped;
+    std::vector<std::pair<std::string, SignalId>> ids;
+    for (const char *n : kEye)
+        ids.emplace_back(n, raw.add_signal(n));
+    for (const char *n : kFace)
+        ids.emplace_back(n, raw.add_signal(n));
+
+    StatsRegistry stats;
+    RateStat sim_rate, frame_rate;
+    stats.add("sim.values_per_s", &sim_rate);
+    stats.add("sim.frames_per_s", &frame_rate);
+
+    // Remapping with a profile store in the config dir.
+    remap::ProfileStore store(std::filesystem::path(config_dir) / "remap");
+    remap::RemapStage stage(raw, mapped, ThreadSpec{"bbl-remap", {}, 0});
+    {
+        std::string err;
+        auto prof = store.load(store.active(), &err);
+        if (!prof) {
+            prof = remap::profile_from_json(demo_profile());
+            store.save(*prof);
+            store.set_active(prof->name);
+        }
+        stage.set_profile(*prof);
+    }
+    stage.start();
+
+    // OSC routes: VRChat face and eye on 9000, a disabled Resonite route, and an echo route to the monitor port so the
+    // OSC page shows addresses that are both sent and received.
+    json routes = json::array();
+    routes.push_back({{"id", "vrchat_face"}, {"label", "VRChat face"}, {"host", osc_host}, {"port", 9000},
+                      {"group", "face"}, {"layout", "vrcft_v2"}});
+    routes.push_back({{"id", "vrchat_eye"}, {"label", "VRChat eye"}, {"host", osc_host}, {"port", 9000},
+                      {"group", "eye"}, {"layout", "etvr"}});
+    routes.push_back({{"id", "resonite"}, {"label", "Resonite"}, {"enabled", false}, {"host", osc_host},
+                      {"port", 9015}, {"layout", "resonite"}});
+    if (listen_port > 0)
+        routes.push_back({{"id", "echo"}, {"label", "Loopback echo"}, {"host", "127.0.0.1"}, {"port", listen_port},
+                          {"group", "eye"}, {"layout", "etvr"}, {"max_rate_hz", 10},
+                          {"custom", {{{"address", "/avatar/parameters/Custom/Smile"}, {"expr", "mouthSmileLeft"}}}}});
+    const json threads = json::object();
+    oscr::RouterSink router({{"type", "osc_router"}, {"routes", routes}},
+                            SinkDeps{"osc_router", threads, mapped, stats});
+    router.start();
+    if (listen_port > 0) {
+        std::string err;
+        if (!oscr::monitor().listen(listen_port, &err))
+            LOG.warn("monitor: %s", err.c_str());
+    }
+
+    web::PreviewTap preview({{"fps", 15}, {"quality", 75}, {"max_size", 400}});
+    SimSettings settings;
+
+    web::WebDeps deps;
+    deps.raw = &raw;
+    deps.mapped = &mapped;
+    deps.remap = &stage;
+    deps.profiles = &store;
+    deps.router = &router;
+    deps.monitor = &oscr::monitor();
+    deps.preview = &preview;
+    deps.stats = &stats;
+    deps.version = "sim";
+    deps.profile = "host-sim";
+    deps.list_settings = [&settings] {
+        std::lock_guard lock(settings.mutex);
+        return json::array({
+            {{"id", "/sim/speed"}, {"label", "Motion speed"}, {"hint", "Time scale of the fake face"},
+             {"value", settings.speed}, {"options", {0.25, 0.5, 1.0, 2.0}}, {"labels", {"0.25x", "0.5x", "1x", "2x"}}},
+            {{"id", "/sim/talking"}, {"label", "Talking"}, {"hint", "Jaw and mouth motion bursts"},
+             {"value", settings.talking}, {"options", {false, true}}, {"labels", {"Off", "On"}}},
+            {{"id", "/sim/blinking"}, {"label", "Blinking"}, {"value", settings.blinking},
+             {"options", {false, true}}, {"labels", {"Off", "On"}}},
+            {{"id", "/sim/noise"}, {"label", "Noise"}, {"hint", "Gaussian noise on every value"},
+             {"value", settings.noise}, {"options", {0.0, 0.01, 0.02, 0.05, 0.1}}},
+        });
+    };
+    deps.apply_setting = [&settings](const std::string &id, const json &v) -> std::string {
+        std::lock_guard lock(settings.mutex);
+        if (id == "/sim/speed" && v.is_number())
+            settings.speed = std::clamp(v.get<double>(), 0.05, 5.0);
+        else if (id == "/sim/talking" && v.is_boolean())
+            settings.talking = v.get<bool>();
+        else if (id == "/sim/blinking" && v.is_boolean())
+            settings.blinking = v.get<bool>();
+        else if (id == "/sim/noise" && v.is_number())
+            settings.noise = std::clamp(v.get<double>(), 0.0, 0.5);
+        else
+            return "unknown setting or bad value: " + id;
+        LOG.info("setting %s = %s", id.c_str(), v.dump().c_str());
+        return "";
+    };
+    deps.recent_logs = [](size_t n) { return log::recent(n); };
+    const uint64_t t0 = mono_ns();
+    deps.runtime_status = [&] {
+        return json{{"simulator", true},
+                    {"remap_updates", stage.updates()},
+                    {"sources", {{"eye", "simulated"}, {"face", "simulated"}}}};
+    };
+
+    web::WebUi ui(opt, deps, ThreadSpec{"bbl-web", {}, 0});
+    std::string err;
+    if (!ui.start(&err)) {
+        std::fprintf(stderr, "web UI: %s\n", err.c_str());
+        router.stop();
+        stage.stop();
+        return 1;
+    }
+    LOG.info("simulator running: open http://localhost:%d/  (profiles in %s, OSC to %s)", ui.port(),
+             config_dir.c_str(), osc_host.c_str());
+
+    std::mt19937 rng(1234);
+    Face face(rng);
+    std::map<std::string, float> values;
+    std::vector<std::pair<SignalId, Signal>> batch;
+    std::vector<uint8_t> eye_img(256 * 256), face_img(320 * 240);
+    double sim_t = 0;
+    uint64_t last = mono_ns(), tick = 0;
+    const uint64_t period = 1'000'000'000ull / 90;
+    uint64_t next = last;
+    while (!g_stop) {
+        next += period;
+        const uint64_t now = mono_ns();
+        if (next < now)
+            next = now;
+        sleep_ns(next - now);
+        const uint64_t t = mono_ns();
+        const double dt = double(t - last) / 1e9;
+        last = t;
+        double speed;
+        {
+            std::lock_guard lock(settings.mutex);
+            speed = settings.speed;
+            sim_t += dt * speed;
+            face.step(sim_t, dt * speed, settings, values);
+        }
+        batch.clear();
+        for (const auto &[name, id] : ids)
+            batch.push_back({id, Signal{values[name], 1.f, t}});
+        raw.update(batch);
+        sim_rate.tick();
+        if (tick++ % 3 == 0) {   // Camera frames at 30 Hz.
+            const uint32_t seed = uint32_t(tick);
+            draw_eye(eye_img, 256, 256, values["LeftEyeX"], values["LeftEyeY"], values["LeftEyeLid"],
+                     values["LeftEyeDilation"], seed);
+            preview.offer_gray("eye_l", eye_img.data(), 256, 256, 256);
+            draw_eye(eye_img, 256, 256, values["RightEyeX"], values["RightEyeY"], values["RightEyeLid"],
+                     values["RightEyeDilation"], seed + 1);
+            preview.offer_gray("eye_r", eye_img.data(), 256, 256, 256);
+            draw_face(face_img, 320, 240, values["jawOpen"], values["mouthSmileLeft"], values["mouthSmileRight"],
+                      values["mouthPucker"], seed + 2);
+            preview.offer_gray("face", face_img.data(), 320, 240, 320);
+            frame_rate.tick();
+        }
+    }
+    LOG.info("stopping after %.1f s", double(mono_ns() - t0) / 1e9);
+    ui.stop();
+    router.stop();
+    stage.stop();
     return 0;
 }
