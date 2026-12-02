@@ -8,7 +8,9 @@
 #include "core/metrics.h"
 #include "core/threading.h"
 #include "osc_router/osc_router.h"
+#include "model/face_shapes.h"
 #include "remap/remap.h"
+#include "train/trainer.h"
 #include "state/expression_state.h"
 #include "web/web_ui.h"
 
@@ -377,6 +379,71 @@ int main(int argc, char **argv) {
                     {"sources", {{"eye", "simulated"}, {"face", "simulated"}}}};
     };
 
+    // Personal face training: the fake face follows the prompts at half strength, like a model that under-reacts,
+    // so the correction has something to learn. BABBLE_SIM_PYTHON = a Python with torch enables the model trainer.
+    train::TrainerDeps tdeps;
+    tdeps.raw = &raw;
+    tdeps.data_dir = std::filesystem::path(config_dir) / "data";
+    tdeps.script = std::filesystem::path("tools/train/train_face.py");
+    tdeps.python = getenv("BABBLE_SIM_PYTHON") ? getenv("BABBLE_SIM_PYTHON") : "";
+    tdeps.models_dir = std::filesystem::path(config_dir) / "models";
+    tdeps.speak = false;
+    train::Trainer trainer(tdeps);
+    trainer.open_session("");
+    deps.train_status = [&trainer] {
+        json j = train::to_json(trainer.status());
+        j["routine"] = train::to_json(trainer.routine());
+        return j;
+    };
+    deps.train_action = [&trainer, &stage](const std::string &a) -> std::string {
+        std::string err;
+        const auto split = [](std::string s) {
+            std::vector<std::string> out;
+            for (size_t p; (p = s.find(',')) != std::string::npos; s.erase(0, p + 1))
+                out.push_back(s.substr(0, p));
+            if (!s.empty())
+                out.push_back(s);
+            return out;
+        };
+        const auto set_corr = [&](std::optional<remap::FaceCorrection> c) {
+            remap::Profile p = stage.profile();
+            if (c)
+                p.correction = *c;
+            else
+                p.correction.enabled = false;
+            stage.set_profile(p);
+            trainer.set_correction_active(c.has_value());
+        };
+        bool ok = true;
+        if (a == "record_all")
+            ok = trainer.record_all(&err);
+        else if (a == "record_missing")
+            ok = trainer.record_missing(&err);
+        else if (a.rfind("record:", 0) == 0)
+            ok = trainer.record(split(a.substr(7)), &err);
+        else if (a == "stop")
+            trainer.stop_recording();
+        else if (a.rfind("forget:", 0) == 0)
+            for (const auto &id : split(a.substr(7)))
+                trainer.forget(id);
+        else if (a == "new_session")
+            ok = trainer.new_session(&err);
+        else if (a == "train_correction" || a == "train_and_use_correction" || a == "use_correction") {
+            auto c = trainer.train_correction(&err);
+            ok = c.has_value();
+            if (ok && a != "train_correction")
+                set_corr(remap::face_correction_from_json(*c));
+        } else if (a == "remove_correction")
+            set_corr(std::nullopt);
+        else if (a == "train_model")
+            ok = trainer.train_cnn(3, &err);
+        else if (a == "cancel_model")
+            trainer.cancel_cnn();
+        else
+            return "not in the simulator: " + a;
+        return ok ? std::string() : err;
+    };
+
     web::WebUi ui(opt, deps, ThreadSpec{"bbl-web", {}, 0});
     std::string err;
     if (!ui.start(&err)) {
@@ -413,6 +480,16 @@ int main(int argc, char **argv) {
             sim_t += dt * speed;
             face.step(sim_t, dt * speed, settings, values);
         }
+        // While a training step records, the face does what the prompt asks, at half strength.
+        if (const train::Status ts = trainer.status(); ts.phase != train::Status::Phase::Idle) {
+            for (const auto &s : trainer.routine().steps)
+                if (s.id == ts.step_id) {
+                    for (const char *shape : face::kShapes)
+                        values[shape] = 0.0f;
+                    for (const auto &[shape, v] : s.targets)
+                        values[shape] = 0.5f * ts.label * v;
+                }
+        }
         batch.clear();
         for (const auto &[name, id] : ids)
             batch.push_back({id, Signal{values[name], 1.f, t}});
@@ -429,8 +506,19 @@ int main(int argc, char **argv) {
             draw_face(face_img, 320, 240, values["jawOpen"], values["mouthSmileLeft"], values["mouthSmileRight"],
                       values["mouthPucker"], seed + 2);
             preview.offer_gray("face", face_img.data(), 320, 240, 320);
+            auto fr = std::make_shared<Frame>();
+            fr->width = 320;
+            fr->height = 240;
+            fr->stride = 320;
+            fr->data = face_img.data();
+            fr->size = face_img.size();
+            StereoFrame sf;
+            sf.left = fr;
+            trainer.offer_frames("face", sf);
             frame_rate.tick();
         }
+        if (tick % 9 == 0)
+            trainer.tick(mono_ns());
     }
     LOG.info("stopping after %.1f s", double(mono_ns() - t0) / 1e9);
     ui.stop();

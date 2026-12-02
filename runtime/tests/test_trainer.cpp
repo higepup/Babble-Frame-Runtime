@@ -187,6 +187,10 @@ TEST_CASE("training: per-step takes, redo of one step, stop, forget and the corr
     CHECK(t.forget("smile"));
     CHECK_FALSE(t.status().steps[1].recorded);
     CHECK_FALSE(fs::exists(dir / "step_smile.bin"));
+    // Without a smile take, the correction must leave the smile shapes alone instead of learning "always 0".
+    const auto jaw_only = t.train_correction(&err);
+    REQUIRE_MESSAGE(jaw_only, err);
+    CHECK((*jaw_only)["outputs"] == json{"jawOpen"});
     REQUIRE(t.record_missing(&err));   // Now smile is missing.
     t.stop_recording();
     fs::remove_all(data);

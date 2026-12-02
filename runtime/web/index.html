@@ -17,6 +17,7 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
     <button data-page="live" class="active">Live</button>
     <button data-page="remap">Remap</button>
     <button data-page="osc">OSC</button>
+    <button data-page="train">Train</button>
     <button data-page="debug">Debug</button>
   </nav>
   <div class="spacer"></div>
@@ -180,6 +181,64 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
   </div>
 </section>
 
+<!-- Train -->
+<section class="page" id="page-train">
+  <div class="panel" id="train-unavailable" hidden><div class="empty">Training is not available in this runtime (no face pipeline).</div></div>
+  <div class="panel" id="train-prompt" hidden>
+    <div class="train-card">
+      <div class="train-phase" id="tp-phase"></div>
+      <div class="train-instr" id="tp-instr"></div>
+      <div class="train-meta"><span id="tp-step"></span><span id="tp-queue"></span><span id="tp-left" class="mono"></span></div>
+      <div class="train-bar"><i id="tp-bar"></i></div>
+      <div class="train-warn" id="tp-frames" hidden>No face camera frames: is the face tracker on and the headset worn?</div>
+      <div class="row" style="justify-content:center;margin-top:10px">
+        <button id="tp-stop" class="danger">Stop</button>
+        <label class="check"><input type="checkbox" id="tp-voice"> speak here too</label>
+      </div>
+    </div>
+  </div>
+  <div class="panel" id="train-main">
+    <h2>Personal face training <span class="spacer"></span>
+      <span class="muted mono" id="tr-session"></span>
+      <button id="tr-new" title="Start a new, empty recording">New session</button>
+    </h2>
+    <p class="muted" style="margin:0 0 8px">Follow the prompts (shown in the Babble tab in VR and spoken by the headset). Every step is stored on its own: redo a single step or a whole group if it went wrong, then train again. Training uses the latest take of each step.</p>
+    <div class="row" style="margin-bottom:8px">
+      <button id="tr-all" class="primary">Record all</button>
+      <button id="tr-missing">Record missing</button>
+      <button id="tr-poor" title="Record again every step with poor quality">Redo poor steps</button>
+      <span class="spacer"></span>
+      <span id="tr-count" class="muted"></span>
+    </div>
+    <div id="tr-steps" class="train-steps"></div>
+  </div>
+  <div class="grid2">
+    <div class="panel">
+      <h2>1. Correction <span class="badge" id="tc-badge"></span></h2>
+      <p class="muted" style="margin:0 0 8px">Fast (seconds): learns how your face differs from what the current model sees, and corrects its outputs. Keeps the current model.</p>
+      <div class="row">
+        <button id="tc-train" class="primary">Train and use</button>
+        <button id="tc-use">Use</button>
+        <button id="tc-remove">Remove</button>
+      </div>
+      <p class="mono muted" id="tc-text" style="margin:8px 0 0"></p>
+    </div>
+    <div class="panel">
+      <h2>2. Personal model <span class="badge" id="tm-badge"></span></h2>
+      <p class="muted" style="margin:0 0 8px">Slow (minutes, best while you're not in VR): trains a whole face model on your recording with PyTorch on the headset, then runs it as a custom model.</p>
+      <div class="row">
+        <button id="tm-train" class="primary">Train model</button>
+        <button id="tm-cancel">Cancel</button>
+        <button id="tm-use">Use model</button>
+        <button id="tm-builtin">Back to built-in</button>
+      </div>
+      <div class="train-bar small" style="margin-top:8px"><i id="tm-bar"></i></div>
+      <p class="mono muted" id="tm-text" style="margin:6px 0 0"></p>
+    </div>
+  </div>
+  <p class="muted mono" id="tr-message"></p>
+</section>
+
 <!-- Debug -->
 <section class="page" id="page-debug">
   <div class="panel">
@@ -240,6 +299,7 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
 <script src="static/js/remap.js"></script>
 <script src="static/js/osc.js"></script>
 <script src="static/js/debug.js"></script>
+<script src="static/js/train.js"></script>
 <script src="static/js/main.js"></script>
 </body>
 </html>
