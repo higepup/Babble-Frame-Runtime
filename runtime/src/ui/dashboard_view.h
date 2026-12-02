@@ -154,6 +154,33 @@ struct UpdateNotice {
     bool operator==(const UpdateNotice &) const = default;
 };
 
+// The personal face training for the Train page: a copy of the fields of train::Status that the page shows.
+struct TrainStep {
+    std::string id, label, group;
+    bool recorded = false;
+    uint32_t samples = 0;
+    float quality = 0;   // 0..1
+    bool operator==(const TrainStep &) const = default;
+};
+struct TrainView {
+    bool available = false;   // False hides the Train button on the front page.
+    // "idle", "prep", "relax", "ramp", "hold" or "release".
+    std::string phase = "idle";
+    std::string step_label, instruction;
+    float phase_left_s = 0;
+    float label = 0;               // 0..1, the expression strength to follow now.
+    size_t queue_pos = 0, queue_len = 0;
+    bool frames_ok = true;
+    std::vector<TrainStep> steps;
+    bool correction_ready = false, correction_active = false;
+    float correction_error = 0;
+    bool cnn_available = false, cnn_running = false;
+    std::string cnn_unavailable, cnn_text, cnn_model;
+    float cnn_progress = 0;
+    std::string message;
+    bool operator==(const TrainView &) const = default;
+};
+
 struct Status {
     bool steamvr = false;
     Worn worn = Worn::Unknown;
@@ -177,6 +204,7 @@ struct Status {
     // The data for the Outputs page, where pc_address "" means automatic.
     std::vector<OutputModule> outputs{};
     std::string pc_address{}, output_error{};
+    TrainView train{};   // The Train page (personal face model training).
 };
 
 // A user setting that shows as a row of choices or as a switch, where id is its JSON pointer in the config.
@@ -236,6 +264,10 @@ public:
         // A choice on the Outputs page as a setting id and the new value as JSON text.
         std::optional<std::pair<std::string, std::string>> output_setting;
         std::optional<std::string> edit_text;   // The id of the text setting to type in with the keyboard.
+        // A Train page action: "record_all", "record_missing", "record:<step id>", "stop", "forget:<step id>",
+        // "train_correction", "use_correction", "remove_correction", "train_model", "cancel_model", "use_model",
+        // "new_session".
+        std::optional<std::string> train;
     };
     // Finds the element at p in the last render.
     ClickResult click(Point p);
