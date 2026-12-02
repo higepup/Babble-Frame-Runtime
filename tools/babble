@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Everyday commands for the Babble dev build on the Steam Frame, run from WSL on the PC.
+#
+#   babble ui [page]   open the tuning web UI (SSH tunnel + browser), e.g. "babble ui train"; Ctrl+C closes it
+#   babble ssh         a shell on the headset
+#   babble restart     restart the Babble runtime on the headset (the driver starts the new one; SteamVR stays)
+#   babble logs        follow the runtime log on the headset
+#   babble status      is the headset reachable, which runtime runs, is the UI up
+#   babble unlock      start the SSH key agent and unlock the Frame key (once per PC boot)
+#   babble build       copy the source to the headset and build it there (then "babble restart")
+#
+# Settings (environment): BABBLE_FRAME (ssh host, default "frame" from ~/.ssh/config), BABBLE_KEY
+# (default ~/.ssh/frame_ed25519), BABBLE_PORT (local port for the UI, default 8099), BABBLE_REPO (the checkout,
+# default the folder this script is in).
+set -euo pipefail
+
+FRAME="${BABBLE_FRAME:-frame}"
+KEY="${BABBLE_KEY:-$HOME/.ssh/frame_ed25519}"
+PORT="${BABBLE_PORT:-8099}"
+SOCK="$HOME/.ssh/agent.sock"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO="${BABBLE_REPO:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+export SSH_AUTH_SOCK="$SOCK"
+
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+die() { printf 'babble: %s\n' "$*" >&2; exit 1; }
+
+# Makes sure the agent runs and holds the key (asks for the passphrase once).
+unlock() {
+    local rc=0
+    ssh-add -l >/dev/null 2>&1 || rc=$?
+    case $rc in
+    0) ;;   # The agent has keys.
+    1) ;;   # The agent runs but has no keys.
+    *)      # No agent on the socket: start one (without a time limit).
+        rm -f "$SOCK"
+        ssh-agent -a "$SOCK" >/dev/null || die "cannot start ssh-agent"
+        ;;
+    esac
+    if ! ssh-add -l 2>/dev/null | grep -q "$(ssh-keygen -lf "$KEY.pub" 2>/dev/null | awk '{print $2}')"; then
+        say "Unlocking $KEY (once until the PC restarts)"
+        ssh-add "$KEY" || die "the key was not unlocked"
+    fi
+}
+
+remote() { ssh -o BatchMode=yes -o ConnectTimeout=8 "$FRAME" "$@"; }
+
+open_browser() {
+    local url="$1"
+    if command -v wslview >/dev/null; then wslview "$url" >/dev/null 2>&1 &
+    elif command -v explorer.exe >/dev/null; then explorer.exe "$url" >/dev/null 2>&1 || true
+    elif command -v xdg-open >/dev/null; then xdg-open "$url" >/dev/null 2>&1 &
+    else echo "Open $url in your browser."
+    fi
+}
+
+cmd="${1:-help}"
+shift || true
+case "$cmd" in
+ui)
+    unlock
+    page="${1:-}"
+    url="http://localhost:$PORT/${page:+#$page}"
+    if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+        say "Port $PORT is already in use (a tunnel or the simulator runs): opening $url"
+        open_browser "$url"
+        exit 0
+    fi
+    say "Tunnel to the tuning UI on $FRAME: $url   (Ctrl+C closes it)"
+    ( sleep 1.5; open_browser "$url" ) &
+    exec ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L "127.0.0.1:$PORT:127.0.0.1:8099" "$FRAME"
+    ;;
+ssh)
+    unlock
+    exec ssh "$FRAME" "$@"
+    ;;
+restart)
+    unlock
+    say "Restarting the Babble runtime on $FRAME"
+    remote 'old=$(pgrep -x babble-runtime | head -1); pkill -TERM -x babble-runtime || true
+        for i in $(seq 1 40); do new=$(pgrep -x babble-runtime | head -1); [ -n "$new" ] && [ "$new" != "$old" ] && break; sleep 1; done
+        if [ -n "$new" ] && [ "$new" != "$old" ]; then echo "running again (pid $new): $(readlink /proc/$new/exe)"; else echo "not running yet; check: babble logs"; exit 1; fi'
+    ;;
+logs)
+    unlock
+    exec ssh -t "$FRAME" 'tail -n 40 -F ~/.local/state/babble-frame-runtime/runtime.log'
+    ;;
+status)
+    unlock
+    remote 'p=$(pgrep -x babble-runtime | head -1)
+        if [ -n "$p" ]; then echo "runtime: pid $p, $(readlink /proc/$p/exe)"; else echo "runtime: not running"; fi
+        ss -ltn | grep -q ":8099 " && echo "tuning UI: listening on 8099" || echo "tuning UI: off"' \
+        || die "cannot reach $FRAME (is it on and in Developer Mode?)"
+    ;;
+unlock)
+    unlock
+    ssh-add -l
+    ;;
+build)
+    unlock
+    [ -x "$REPO/tools/sync_to_frame.sh" ] || [ -f "$REPO/tools/sync_to_frame.sh" ] || die "no checkout at $REPO"
+    cd "$REPO" && bash tools/sync_to_frame.sh --host "$FRAME" --build "$@"
+    say "Built. Run: babble restart"
+    ;;
+help|-h|--help)
+    sed -n '2,15p' "$SELF" | sed 's/^# \{0,1\}//'
+    ;;
+*)
+    die "unknown command: $cmd (see: babble help)"
+    ;;
+esac
