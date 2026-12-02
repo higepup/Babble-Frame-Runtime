@@ -166,6 +166,11 @@ std::vector<std::pair<std::string, nlohmann::json>> Dashboard::take_changes() {
     return std::exchange(changes_, {});
 }
 
+std::vector<std::string> Dashboard::take_train_requests() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(train_requests_, {});
+}
+
 bool Dashboard::create_overlays() {
     bool ok = false;
     vr::EVROverlayError err = vr::VROverlayError_None;
@@ -393,8 +398,6 @@ void Dashboard::run() {
             if (r.update)
                 update_request_ = true;
             std::lock_guard<std::mutex> lock(mutex_);
-            if (r.train)
-                train_requests_.push_back(*r.train);
             // Show string settings immediately, and let the main thread apply them.
             if (r.mouth_source && *r.mouth_source != status_.mouth_source) {
                 status_.mouth_source = *r.mouth_source;
@@ -409,6 +412,8 @@ void Dashboard::run() {
             }
             if (r.edit_text)
                 keyboard_for = r.edit_text;
+            if (r.train)
+                train_requests_.push_back(*r.train);
             if (r.camera && *r.camera != status_.camera) {
                 status_.camera = *r.camera;
                 changes_.emplace_back("/sources/face/camera", *r.camera);
