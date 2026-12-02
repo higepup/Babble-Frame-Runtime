@@ -49,6 +49,10 @@ struct Engine::Plan {
     // The output index of each eye signal for the link stage, -1 if missing.
     enum EyeSlot { kLL, kRL, kLW, kRW, kLS, kRS, kLX, kLY, kRX, kRY, kEyeSlots };
     int eye[kEyeSlots];
+    // The face correction: raw indices of its inputs (-1 = missing, read as 0) and outputs (-1 = skipped).
+    bool correction = false;
+    std::vector<int> corr_in, corr_out;
+    std::vector<Signal> scratch;   // The raw values with the corrected outputs.
 };
 
 // The time-based part of the eye link.
@@ -186,6 +190,17 @@ bool Engine::compile(const std::vector<std::string> &raw_names) {
     for (int s = 0; s < Plan::kEyeSlots; s++) {
         const auto it = std::find(plan->out_names.begin(), plan->out_names.end(), kEyeNames[s]);
         plan->eye[s] = it == plan->out_names.end() ? -1 : int(it - plan->out_names.begin());
+    }
+    const FaceCorrection &fc = profile_.correction;
+    if (!profile_.bypass && fc.enabled && !fc.outputs.empty() &&
+        fc.weights.size() == fc.outputs.size() * (fc.inputs.size() + 1)) {
+        for (const auto &n : fc.inputs)
+            plan->corr_in.push_back(find(n));
+        for (const auto &n : fc.outputs)
+            plan->corr_out.push_back(find(n));
+        // Only worth running if at least one output and one input exist.
+        plan->correction = std::any_of(plan->corr_out.begin(), plan->corr_out.end(), [](int i) { return i >= 0; }) &&
+                           std::any_of(plan->corr_in.begin(), plan->corr_in.end(), [](int i) { return i >= 0; });
     }
     plan_ = std::move(plan);
     dirty_ = false;
@@ -352,7 +367,30 @@ float percentile_of(std::vector<float> &sorted, double pct) {
 void Engine::run(const Signal *raw, size_t n, uint64_t now_ns, Signal *mapped, Signal *source, Trace *traces) {
     if (!plan_)
         return;
-    const Plan &plan = *plan_;
+    Plan &plan = *plan_;
+    if (plan.correction) {
+        // The corrected outputs replace their raw values for everything below (maps, combines, calibration).
+        const FaceCorrection &fc = profile_.correction;
+        plan.scratch.assign(raw, raw + n);
+        const size_t stride = fc.inputs.size() + 1;
+        const float lo = std::min(fc.out_min, fc.out_max), hi = std::max(fc.out_min, fc.out_max);
+        for (size_t o = 0; o < plan.corr_out.size(); o++) {
+            const int oi = plan.corr_out[o];
+            if (oi < 0 || size_t(oi) >= n)
+                continue;
+            const float *w = fc.weights.data() + o * stride;
+            float v = w[stride - 1];
+            for (size_t i = 0; i < plan.corr_in.size(); i++) {
+                const int ii = plan.corr_in[i];
+                if (ii >= 0 && size_t(ii) < n)
+                    v += w[i] * raw[ii].value;
+            }
+            v = std::clamp(v, lo, hi);
+            Signal &s = plan.scratch[size_t(oi)];
+            s.value += (v - s.value) * fc.mix;
+        }
+        raw = plan.scratch.data();
+    }
     const auto at = [&](uint32_t i) { return i < n ? raw[i] : Signal{}; };
     for (size_t i = 0; i < plan.items.size(); i++) {
         const Plan::Item &item = plan.items[i];

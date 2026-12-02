@@ -177,12 +177,28 @@ nlohmann::json eye_link_schema();
 // The settings the UI offers as "recommended": lid sync with blink coupling, linked widen and squint, vergence gaze.
 EyeLink recommended_eye_link();
 
+// A personal linear correction of the face model's outputs, trained from a prompted recording (train::Trainer):
+// for each output, value = clamp(sum_i w[i] * input_i + bias, out_min, out_max), blended with the uncorrected value
+// by `mix`. It runs on the raw values before the per-signal mapping; signals that are not outputs pass unchanged.
+struct FaceCorrection {
+    bool enabled = false;
+    std::string session;                    // The recording it was trained from.
+    std::vector<std::string> inputs, outputs;
+    std::vector<float> weights;             // outputs.size() rows of inputs.size() + 1 values (the last is the bias).
+    float mix = 1;
+    float out_min = 0, out_max = 1;
+    bool operator==(const FaceCorrection &) const = default;
+};
+nlohmann::json to_json(const FaceCorrection &c);
+std::optional<FaceCorrection> face_correction_from_json(const nlohmann::json &j, std::string *error = nullptr);
+
 struct Profile {
     std::string name = "default";
     bool bypass = false;                    // True passes every value through unchanged.
     std::vector<ParamMap> params;           // At most one entry per target.
     std::vector<std::string> hidden;        // Output signals that are dropped (not sent to any sink).
     EyeLink eye_link;
+    FaceCorrection correction;
     bool operator==(const Profile &) const = default;
 };
 nlohmann::json to_json(const Profile &p);

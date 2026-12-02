@@ -1,0 +1,1000 @@
+#include "train/trainer.h"
+
+#include "core/clock.h"
+#include "core/log.h"
+#include "model/face_shapes.h"
+#include "model/image_ops.h"
+#include "platform/process.h"
+#include "state/expression_state.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <set>
+
+namespace {
+const babble::log::Logger LOG("train");
+}
+
+namespace babble::train {
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+namespace {
+
+constexpr char kMagic[8] = {'B', 'B', 'L', 'T', 'R', 'N', '0', '1'};
+constexpr uint64_t kFramesTimeoutNs = 1'000'000'000ull;
+
+size_t shape_index(const std::string &name) {
+    for (size_t i = 0; i < face::kShapes.size(); i++)
+        if (name == face::kShapes[i])
+            return i;
+    return SIZE_MAX;
+}
+
+bool valid_id(const std::string &s) {
+    return !s.empty() && s.size() <= 48 &&
+           std::all_of(s.begin(), s.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
+}
+
+std::string now_name() {
+    const time_t t = time(nullptr);
+    struct tm tm {};
+    localtime_r(&t, &tm);
+    char buf[64];
+    strftime(buf, sizeof(buf), "session-%Y%m%d-%H%M%S", &tm);
+    return buf;
+}
+
+bool write_text(const fs::path &p, const std::string &text) {
+    const fs::path tmp = p.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << text;
+        if (!f)
+            return false;
+    }
+    std::error_code ec;
+    fs::rename(tmp, p, ec);
+    return !ec;
+}
+
+json read_json(const fs::path &p) {
+    std::ifstream f(p);
+    if (!f)
+        return nullptr;
+    json j = json::parse(f, nullptr, false);
+    return j.is_discarded() ? json() : j;
+}
+
+// The fields of one sample after the uint64 time.
+constexpr size_t kLabelBytes = kShapeCount * sizeof(float);
+
+}
+
+// ---- Routine -------------------------------------------------------------------------------------------------------
+
+Routine default_routine() {
+    Routine r;
+    const auto step = [&](const char *id, const char *group, const char *label, const char *instruction,
+                          std::map<std::string, float> targets, double hold = 2.0) {
+        r.steps.push_back(Step{id, label, instruction, std::move(targets), hold, group});
+    };
+    step("neutral", "Neutral", "Neutral face", "Relax your face completely and keep it still", {}, 3.0);
+    step("jaw_open", "Jaw", "Jaw open", "Open your jaw as wide as you can", {{"jawOpen", 1}});
+    step("jaw_left", "Jaw", "Jaw left", "Slide your jaw to the left", {{"jawLeft", 1}});
+    step("jaw_right", "Jaw", "Jaw right", "Slide your jaw to the right", {{"jawRight", 1}});
+    step("jaw_forward", "Jaw", "Jaw forward", "Push your jaw forward", {{"jawForward", 1}});
+    step("mouth_close", "Jaw", "Closed mouth, jaw open", "Open your jaw halfway but keep your lips together",
+         {{"jawOpen", 0.5f}, {"mouthClose", 0.5f}});
+    step("smile", "Mouth", "Smile", "Smile wide with both corners", {{"mouthSmileLeft", 1}, {"mouthSmileRight", 1}});
+    step("smile_left", "Mouth", "Smile left", "Smile with only the left corner of your mouth", {{"mouthSmileLeft", 1}});
+    step("smile_right", "Mouth", "Smile right", "Smile with only the right corner of your mouth",
+         {{"mouthSmileRight", 1}});
+    step("frown", "Mouth", "Frown", "Pull both mouth corners down", {{"mouthFrownLeft", 1}, {"mouthFrownRight", 1}});
+    step("frown_left", "Mouth", "Frown left", "Pull only the left mouth corner down", {{"mouthFrownLeft", 1}});
+    step("frown_right", "Mouth", "Frown right", "Pull only the right mouth corner down", {{"mouthFrownRight", 1}});
+    step("dimple", "Mouth", "Dimple", "Press both mouth corners back into your cheeks",
+         {{"mouthDimpleLeft", 1}, {"mouthDimpleRight", 1}});
+    step("stretch", "Mouth", "Stretch", "Stretch your mouth corners sideways and down, like a grimace",
+         {{"mouthStretchLeft", 1}, {"mouthStretchRight", 1}});
+    step("mouth_left", "Mouth", "Mouth left", "Move your closed mouth to the left", {{"mouthLeft", 1}});
+    step("mouth_right", "Mouth", "Mouth right", "Move your closed mouth to the right", {{"mouthRight", 1}});
+    step("pucker", "Lips", "Pucker", "Pucker your lips like a kiss", {{"mouthPucker", 1}});
+    step("funnel", "Lips", "Funnel", "Make an O shape with your lips, as in 'ooh'", {{"mouthFunnel", 1}});
+    step("press", "Lips", "Press lips", "Press your lips together hard", {{"mouthPressLeft", 1}, {"mouthPressRight", 1}});
+    step("roll_upper", "Lips", "Roll upper lip", "Roll your upper lip in over your teeth", {{"mouthRollUpper", 1}});
+    step("roll_lower", "Lips", "Roll lower lip", "Roll your lower lip in over your teeth", {{"mouthRollLower", 1}});
+    step("shrug_upper", "Lips", "Raise upper lip", "Push your upper lip up, like a pout", {{"mouthShrugUpper", 1}});
+    step("shrug_lower", "Lips", "Raise lower lip", "Push your lower lip up and out, like a pout",
+         {{"mouthShrugLower", 1}});
+    step("upper_up", "Lips", "Upper lip up", "Raise your upper lip to show your top teeth",
+         {{"mouthUpperUpLeft", 1}, {"mouthUpperUpRight", 1}});
+    step("lower_down", "Lips", "Lower lip down", "Pull your lower lip down to show your bottom teeth",
+         {{"mouthLowerDownLeft", 1}, {"mouthLowerDownRight", 1}});
+    step("cheek_puff", "Cheeks", "Puff cheeks", "Puff out both cheeks with air", {{"cheekPuffLeft", 1}, {"cheekPuffRight", 1}});
+    step("cheek_suck", "Cheeks", "Suck cheeks", "Suck your cheeks in", {{"cheekSuckLeft", 1}, {"cheekSuckRight", 1}});
+    step("sneer", "Nose", "Sneer", "Wrinkle your nose, like a sneer", {{"noseSneerLeft", 1}, {"noseSneerRight", 1}});
+    step("tongue_out", "Tongue", "Tongue out", "Stick your tongue straight out", {{"tongueOut", 1}, {"jawOpen", 0.3f}});
+    step("tongue_up", "Tongue", "Tongue up", "Stick your tongue out and point it up",
+         {{"tongueOut", 1}, {"tongueUp", 1}, {"jawOpen", 0.3f}});
+    step("tongue_down", "Tongue", "Tongue down", "Stick your tongue out and point it down",
+         {{"tongueOut", 1}, {"tongueDown", 1}, {"jawOpen", 0.3f}});
+    step("tongue_left", "Tongue", "Tongue left", "Stick your tongue out and point it to the left",
+         {{"tongueOut", 1}, {"tongueLeft", 1}, {"jawOpen", 0.3f}});
+    step("tongue_right", "Tongue", "Tongue right", "Stick your tongue out and point it to the right",
+         {{"tongueOut", 1}, {"tongueRight", 1}, {"jawOpen", 0.3f}});
+    return r;
+}
+
+json to_json(const Routine &r) {
+    json steps = json::array();
+    for (const auto &s : r.steps)
+        steps.push_back({{"id", s.id},
+                         {"label", s.label},
+                         {"instruction", s.instruction},
+                         {"targets", s.targets},
+                         {"hold_s", s.hold_s},
+                         {"group", s.group}});
+    return {{"name", r.name}, {"prep_s", r.prep_s}, {"relax_s", r.relax_s}, {"ramp_s", r.ramp_s},
+            {"release_s", r.release_s}, {"steps", steps}};
+}
+
+std::optional<Routine> routine_from_json(const json &j, std::string *error) {
+    const auto fail = [&](const std::string &m) {
+        if (error)
+            *error = m;
+        return std::optional<Routine>();
+    };
+    if (!j.is_object() || !j.contains("steps") || !j["steps"].is_array())
+        return fail("routine: expected {\"steps\": [...]}");
+    Routine r;
+    try {
+        r.name = j.value("name", r.name);
+        r.prep_s = j.value("prep_s", r.prep_s);
+        r.relax_s = j.value("relax_s", r.relax_s);
+        r.ramp_s = j.value("ramp_s", r.ramp_s);
+        r.release_s = j.value("release_s", r.release_s);
+        std::set<std::string> ids;
+        for (const auto &s : j["steps"]) {
+            Step st;
+            st.id = s.at("id").get<std::string>();
+            st.label = s.value("label", st.id);
+            st.instruction = s.value("instruction", st.label);
+            st.hold_s = s.value("hold_s", 2.0);
+            st.group = s.value("group", "Other");
+            const json targets = s.value("targets", json::object());   // Named: items() would dangle on a temporary.
+            for (const auto &[k, v] : targets.items()) {
+                if (shape_index(k) == SIZE_MAX)
+                    return fail("routine step " + st.id + ": unknown shape " + k);
+                st.targets[k] = v.get<float>();
+            }
+            if (!valid_id(st.id) || !ids.insert(st.id).second)
+                return fail("routine: bad or duplicate step id " + st.id);
+            r.steps.push_back(std::move(st));
+        }
+    } catch (const json::exception &e) {
+        return fail(std::string("routine: ") + e.what());
+    }
+    for (double v : {r.prep_s, r.relax_s, r.ramp_s, r.release_s})
+        if (!(v >= 0 && v <= 30))
+            return fail("routine: phase times must be in 0..30 s");
+    return r;
+}
+
+std::optional<float> step_label(const Routine &r, const Step &s, double t) {
+    if (t < 0)
+        return std::nullopt;
+    if (t < r.relax_s)
+        return 0.0f;
+    t -= r.relax_s;
+    if (t < r.ramp_s)
+        return r.ramp_s > 0 ? float(t / r.ramp_s) : 1.0f;
+    t -= r.ramp_s;
+    if (t < s.hold_s)
+        return 1.0f;
+    t -= s.hold_s;
+    if (t < r.release_s)
+        return r.release_s > 0 ? float(1.0 - t / r.release_s) : 0.0f;
+    return std::nullopt;
+}
+
+const char *to_string(Status::Phase p) {
+    switch (p) {
+    case Status::Phase::Prep: return "prep";
+    case Status::Phase::Relax: return "relax";
+    case Status::Phase::Ramp: return "ramp";
+    case Status::Phase::Hold: return "hold";
+    case Status::Phase::Release: return "release";
+    default: return "idle";
+    }
+}
+
+json to_json(const Status &s) {
+    json steps = json::array();
+    for (const auto &st : s.steps)
+        steps.push_back({{"id", st.id}, {"label", st.label}, {"group", st.group}, {"recorded", st.recorded},
+                         {"samples", st.samples}, {"quality", st.quality}, {"recorded_at", st.recorded_at}});
+    return {{"available", s.available},
+            {"session", s.session},
+            {"phase", to_string(s.phase)},
+            {"step_id", s.step_id},
+            {"step_label", s.step_label},
+            {"instruction", s.instruction},
+            {"phase_left_s", s.phase_left_s},
+            {"label", s.label},
+            {"queue_pos", s.queue_pos},
+            {"queue_len", s.queue_len},
+            {"frames_ok", s.frames_ok},
+            {"steps", steps},
+            {"correction_ready", s.correction_ready},
+            {"correction_active", s.correction_active},
+            {"correction_error", s.correction_error},
+            {"cnn_available", s.cnn_available},
+            {"cnn_unavailable", s.cnn_unavailable},
+            {"cnn_running", s.cnn_running},
+            {"cnn_progress", s.cnn_progress},
+            {"cnn_text", s.cnn_text},
+            {"cnn_model", s.cnn_model},
+            {"message", s.message}};
+}
+
+// ---- Trainer -------------------------------------------------------------------------------------------------------
+
+struct Trainer::Impl {
+    TrainerDeps deps;
+    const Routine *routine = nullptr;
+    mutable std::mutex mu;
+
+    fs::path session_dir;
+    std::string session;
+    std::map<std::string, StepStatus> steps;   // By id, the recorded takes.
+
+    // The recording.
+    std::vector<std::string> queue;
+    size_t queue_pos = 0;
+    const Step *step = nullptr;
+    uint64_t step_start_ns = 0;     // The start of the prep of the current step.
+    FILE *file = nullptr;           // The .tmp file of the current take.
+    fs::path file_path;
+    uint32_t samples = 0;
+    uint64_t last_frame_ns = 0;
+    Status::Phase spoken = Status::Phase::Idle;
+    // The base model's output for each shape: the index in the raw state, found once per take.
+    std::vector<int> base_index;
+    std::vector<Signal> raw_values;
+    std::vector<uint8_t> image;
+    // Per target shape of the take: sums for the correlation of the base output with the label.
+    struct Corr {
+        size_t shape;
+        double n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+    };
+    std::vector<Corr> corr;
+
+    // Training.
+    bool correction_ready = false, correction_active = false;
+    float correction_error = 0;
+    std::unique_ptr<Process> cnn;
+    std::string cnn_out_buf;
+    float cnn_progress = 0;
+    std::string cnn_text, cnn_model;
+    std::string message;
+
+    // Speaks through speech-dispatcher on the headset if it is there; spd-say queues the text and returns at once.
+    void speak(const std::string &text) const {
+        static const bool have = Process::find_in_path("spd-say").has_value();
+        if (have && deps.speak)
+            Process::run({"spd-say", "--", text}, nullptr, nullptr, 1000);
+    }
+
+    void refresh_steps() {
+        steps.clear();
+        for (const auto &s : routine->steps) {
+            StepStatus st{s.id, s.label, s.group};
+            const json j = read_json(session_dir / ("step_" + s.id + ".json"));
+            if (j.is_object() && fs::exists(session_dir / ("step_" + s.id + ".bin"))) {
+                st.recorded = true;
+                st.samples = j.value("samples", 0u);
+                st.quality = j.value("quality", 0.0f);
+                st.recorded_at = j.value("recorded_at", 0.0);
+            }
+            steps[s.id] = st;
+        }
+        correction_ready = fs::exists(session_dir / "correction.json");
+        cnn_model = fs::exists(session_dir / "model" / "personal.onnx") ? (session_dir / "model" / "personal.onnx").string()
+                                                                         : std::string();
+    }
+
+    void abort_take() {
+        if (file) {
+            fclose(file);
+            file = nullptr;
+            std::error_code ec;
+            fs::remove(file_path, ec);
+        }
+        step = nullptr;
+    }
+
+    void begin_take(uint64_t now) {
+        step = nullptr;
+        while (queue_pos < queue.size()) {
+            const auto it = std::find_if(routine->steps.begin(), routine->steps.end(),
+                                         [&](const Step &s) { return s.id == queue[queue_pos]; });
+            if (it != routine->steps.end()) {
+                step = &*it;
+                break;
+            }
+            queue_pos++;
+        }
+        if (!step)
+            return;
+        step_start_ns = now;
+        samples = 0;
+        spoken = Status::Phase::Idle;
+        corr.clear();
+        for (const auto &[shape, v] : step->targets)
+            if (v != 0)
+                corr.push_back({shape_index(shape)});
+        // The base outputs: the face shapes in the raw state.
+        base_index.assign(kShapeCount, -1);
+        if (deps.raw) {
+            const auto names = deps.raw->names();
+            for (size_t i = 0; i < kShapeCount; i++)
+                for (size_t k = 0; k < names.size(); k++)
+                    if (names[k] == face::kShapes[i])
+                        base_index[i] = int(k);
+        }
+        file_path = session_dir / ("step_" + step->id + ".bin.tmp");
+        file = fopen(file_path.c_str(), "wb");
+        if (!file) {
+            message = "cannot write " + file_path.string();
+            LOG.error("%s", message.c_str());
+            step = nullptr;
+            queue.clear();
+            return;
+        }
+        const uint32_t wh[2] = {uint32_t(kImageSize), uint32_t(kImageSize)};
+        fwrite(kMagic, 1, sizeof(kMagic), file);
+        fwrite(wh, sizeof(uint32_t), 2, file);
+    }
+
+    float take_quality() const {
+        if (corr.empty())
+            return 1.0f;   // Neutral: nothing to follow.
+        double q = 0;
+        for (const auto &c : corr) {
+            const double vx = c.n * c.sxx - c.sx * c.sx, vy = c.n * c.syy - c.sy * c.sy;
+            const double r = vx > 1e-12 && vy > 1e-12 ? (c.n * c.sxy - c.sx * c.sy) / std::sqrt(vx * vy) : 0.0;
+            q += std::clamp(r, 0.0, 1.0);
+        }
+        return float(q / double(corr.size()));
+    }
+
+    void finish_take(uint64_t now) {
+        if (!file || !step)
+            return;
+        fclose(file);
+        file = nullptr;
+        const fs::path final_path = session_dir / ("step_" + step->id + ".bin");
+        if (samples < 10) {
+            std::error_code ec;
+            fs::remove(file_path, ec);
+            message = step->label + ": only " + std::to_string(samples) + " frames, take not kept (is the face camera on?)";
+            LOG.warn("training: %s", message.c_str());
+        } else {
+            std::error_code ec;
+            fs::rename(file_path, final_path, ec);
+            const json meta = {{"id", step->id},
+                               {"samples", samples},
+                               {"recorded_at", double(time(nullptr))},
+                               {"duration_s", routine->step_duration(*step)},
+                               {"base", std::any_of(base_index.begin(), base_index.end(), [](int i) { return i >= 0; })},
+                               {"quality", take_quality()}};
+            write_text(session_dir / ("step_" + step->id + ".json"), meta.dump(2));
+            LOG.info("training: recorded %s (%u frames, quality %.2f)", step->id.c_str(), samples, take_quality());
+        }
+        refresh_steps();
+        queue_pos++;
+        begin_take(now);
+        if (!step) {
+            queue.clear();
+            queue_pos = 0;
+            if (message.empty() || message.find("not kept") == std::string::npos)
+                message = "Recording done";
+            speak("Done.");
+        }
+    }
+
+    Status::Phase phase_at(uint64_t now, float *left, float *label) const {
+        if (!step)
+            return Status::Phase::Idle;
+        const double t = double(now - step_start_ns) * 1e-9;
+        const Routine &r = *routine;
+        double edges[] = {r.prep_s, r.relax_s, r.ramp_s, step->hold_s, r.release_s};
+        const Status::Phase phases[] = {Status::Phase::Prep, Status::Phase::Relax, Status::Phase::Ramp,
+                                        Status::Phase::Hold, Status::Phase::Release};
+        double acc = 0;
+        for (int i = 0; i < 5; i++) {
+            if (t < acc + edges[i]) {
+                if (left)
+                    *left = float(acc + edges[i] - t);
+                if (label)
+                    *label = i == 0 ? 0.0f : step_label(r, *step, t - r.prep_s).value_or(0.0f);
+                return phases[i];
+            }
+            acc += edges[i];
+        }
+        if (left)
+            *left = 0;
+        return Status::Phase::Release;
+    }
+};
+
+Trainer::Trainer(TrainerDeps deps) : impl_(std::make_unique<Impl>()), routine_(default_routine()) {
+    impl_->deps = std::move(deps);
+    impl_->routine = &routine_;
+}
+
+Trainer::~Trainer() { stop(); }
+
+void Trainer::stop() {
+    std::lock_guard lock(impl_->mu);
+    impl_->abort_take();
+    impl_->queue.clear();
+    if (impl_->cnn) {
+        impl_->cnn->terminate(1000);
+        impl_->cnn.reset();
+    }
+}
+
+std::vector<std::string> Trainer::sessions() const {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(impl_->deps.data_dir / "training", ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_directory(ec) && fs::exists(it->path() / "session.json"))
+            out.push_back(it->path().filename().string());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool Trainer::new_session(std::string *error) {
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    if (im.step) {
+        if (error)
+            *error = "stop the recording first";
+        return false;
+    }
+    const std::string name = now_name();
+    const fs::path dir = im.deps.data_dir / "training" / name;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    json shapes = json::array();
+    for (const char *s : face::kShapes)
+        shapes.push_back(s);
+    const json session = {{"name", name},
+                          {"created", double(time(nullptr))},
+                          {"routine", to_json(routine_)},
+                          {"shapes", shapes},
+                          {"image", {{"width", kImageSize}, {"height", kImageSize}}}};
+    if (ec || !write_text(dir / "session.json", session.dump(2))) {
+        if (error)
+            *error = "cannot create " + dir.string();
+        return false;
+    }
+    im.session_dir = dir;
+    im.session = name;
+    im.correction_error = 0;
+    im.cnn_text.clear();
+    im.message = "New session " + name;
+    im.refresh_steps();
+    LOG.info("training: new session %s", dir.c_str());
+    return true;
+}
+
+bool Trainer::open_session(const std::string &name, std::string *error) {
+    std::string pick = name;
+    if (pick.empty()) {
+        const auto list = sessions();
+        if (list.empty())
+            return new_session(error);
+        pick = list.back();
+    }
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    const fs::path dir = im.deps.data_dir / "training" / pick;
+    const json j = read_json(dir / "session.json");
+    if (!j.is_object()) {
+        if (error)
+            *error = "no session " + pick;
+        return false;
+    }
+    // The session keeps the routine it was recorded with, so the steps stay consistent.
+    if (j.contains("routine"))
+        if (auto r = routine_from_json(j["routine"]))
+            routine_ = std::move(*r);
+    im.session_dir = dir;
+    im.session = pick;
+    im.refresh_steps();
+    return true;
+}
+
+bool Trainer::record(const std::vector<std::string> &step_ids, std::string *error) {
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    if (im.session_dir.empty()) {
+        if (error)
+            *error = "no session";
+        return false;
+    }
+    if (im.step || (im.cnn && im.cnn->running())) {
+        if (error)
+            *error = im.step ? "already recording" : "a model is training";
+        return false;
+    }
+    std::vector<std::string> q;
+    for (const auto &id : step_ids)
+        if (std::any_of(routine_.steps.begin(), routine_.steps.end(), [&](const Step &s) { return s.id == id; }))
+            q.push_back(id);
+    if (q.empty()) {
+        if (error)
+            *error = "no known steps to record";
+        return false;
+    }
+    im.queue = std::move(q);
+    im.queue_pos = 0;
+    im.message.clear();
+    im.last_frame_ns = mono_ns();
+    im.begin_take(mono_ns());
+    LOG.info("training: recording %zu steps", im.queue.size());
+    return im.step != nullptr;
+}
+
+bool Trainer::record_all(std::string *error) {
+    std::vector<std::string> ids;
+    for (const auto &s : routine_.steps)
+        ids.push_back(s.id);
+    return record(ids, error);
+}
+
+bool Trainer::record_missing(std::string *error) {
+    std::vector<std::string> ids;
+    {
+        std::lock_guard lock(impl_->mu);
+        for (const auto &s : routine_.steps)
+            if (!impl_->steps[s.id].recorded)
+                ids.push_back(s.id);
+    }
+    if (ids.empty()) {
+        if (error)
+            *error = "every step is recorded";
+        return false;
+    }
+    return record(ids, error);
+}
+
+void Trainer::stop_recording() {
+    std::lock_guard lock(impl_->mu);
+    if (!impl_->step)
+        return;
+    impl_->abort_take();
+    impl_->queue.clear();
+    impl_->queue_pos = 0;
+    impl_->message = "Recording stopped; earlier takes are kept";
+}
+
+bool Trainer::forget(const std::string &step_id) {
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    if (!valid_id(step_id) || im.session_dir.empty())
+        return false;
+    std::error_code ec;
+    const bool removed = fs::remove(im.session_dir / ("step_" + step_id + ".bin"), ec);
+    fs::remove(im.session_dir / ("step_" + step_id + ".json"), ec);
+    im.refresh_steps();
+    return removed;
+}
+
+void Trainer::offer_frames(const std::string &source, const StereoFrame &frames) {
+    if (source != impl_->deps.face_source || !frames.left || !frames.left->data)
+        return;
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    if (!im.step || !im.file)
+        return;
+    const uint64_t now = mono_ns();
+    im.last_frame_ns = now;
+    const double t = double(now - im.step_start_ns) * 1e-9 - routine_.prep_s;
+    const auto label = step_label(routine_, *im.step, t);
+    if (!label)
+        return;   // tick() finishes the take.
+    // The label vector.
+    float labels[kShapeCount] = {};
+    for (const auto &[shape, v] : im.step->targets) {
+        const size_t i = shape_index(shape);
+        if (i < kShapeCount)
+            labels[i] = *label * v;
+    }
+    // The base model's current outputs.
+    float base[kShapeCount];
+    if (im.deps.raw)
+        im.deps.raw->values(im.raw_values);
+    for (size_t i = 0; i < kShapeCount; i++) {
+        const int k = im.base_index[i];
+        base[i] = k >= 0 && size_t(k) < im.raw_values.size() ? im.raw_values[size_t(k)].value : NAN;
+    }
+    for (auto &c : im.corr)
+        if (c.shape < kShapeCount && std::isfinite(base[c.shape])) {
+            const double x = base[c.shape], y = labels[c.shape];
+            c.n++;
+            c.sx += x;
+            c.sy += y;
+            c.sxx += x * x;
+            c.syy += y * y;
+            c.sxy += x * y;
+        }
+    // The image, resized to kImageSize x kImageSize.
+    const Frame &f = *frames.left;
+    im.image.resize(size_t(kImageSize) * kImageSize);
+    img::resize_linear(img::View{f.data, f.width, f.height, f.stride ? f.stride : f.width},
+                       img::Mut{im.image.data(), uint32_t(kImageSize), uint32_t(kImageSize), uint32_t(kImageSize)});
+    const uint64_t t_ns = now;
+    fwrite(&t_ns, sizeof(t_ns), 1, im.file);
+    fwrite(labels, sizeof(float), kShapeCount, im.file);
+    fwrite(base, sizeof(float), kShapeCount, im.file);
+    fwrite(im.image.data(), 1, im.image.size(), im.file);
+    im.samples++;
+}
+
+void Trainer::tick(uint64_t now) {
+    std::string say;
+    {
+        std::lock_guard lock(impl_->mu);
+        Impl &im = *impl_;
+        if (im.step) {
+            const double t = double(now - im.step_start_ns) * 1e-9;
+            if (t >= routine_.prep_s + routine_.step_duration(*im.step)) {
+                im.finish_take(now);   // The next step's prep is spoken on the next tick.
+            } else {
+                const Status::Phase p = im.phase_at(now, nullptr, nullptr);
+                if (p != im.spoken) {
+                    if (p == Status::Phase::Prep)
+                        say = "Next: " + im.step->instruction;
+                    else if (p == Status::Phase::Ramp)
+                        say = "Now";
+                    else if (p == Status::Phase::Release)
+                        say = "Relax";
+                    im.spoken = p;
+                }
+            }
+        }
+        // The CNN trainer's progress lines.
+        if (im.cnn) {
+            im.cnn_out_buf += im.cnn->read_stdout();
+            size_t nl;
+            while ((nl = im.cnn_out_buf.find('\n')) != std::string::npos) {
+                const std::string line = im.cnn_out_buf.substr(0, nl);
+                im.cnn_out_buf.erase(0, nl + 1);
+                const json j = json::parse(line, nullptr, false);
+                if (!j.is_object())
+                    continue;
+                const std::string ev = j.value("event", "");
+                if (ev == "start") {
+                    im.cnn_text = "training on " + std::to_string(j.value("samples", 0)) + " frames";
+                } else if (ev == "epoch") {
+                    const int e = j.value("epoch", 0), n = std::max(1, j.value("epochs", 1));
+                    im.cnn_progress = float(e) / float(n);
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "epoch %d/%d, loss %.4f, val %.4f", e, n, j.value("loss", 0.0),
+                             j.value("val_loss", 0.0));
+                    im.cnn_text = buf;
+                } else if (ev == "done") {
+                    im.cnn_progress = 1;
+                    im.cnn_text = "done, val loss " + std::to_string(j.value("val_loss", 0.0)).substr(0, 6);
+                } else if (ev == "error") {
+                    im.message = "Model training failed: " + j.value("message", std::string("?"));
+                }
+            }
+            if (!im.cnn->running()) {
+                const auto code = im.cnn->exit_code();
+                if (code && *code == 0) {
+                    im.message = "Model trained; choose Use model to run it";
+                    LOG.info("training: model trained (%s)", im.cnn_text.c_str());
+                } else if (im.message.find("failed") == std::string::npos) {
+                    im.message = "Model training stopped" +
+                                 (code ? " (exit " + std::to_string(*code) + ")" : std::string(" (signal)"));
+                }
+                im.cnn.reset();
+                im.refresh_steps();
+            }
+        }
+    }
+    if (!say.empty())
+        impl_->speak(say);
+}
+
+Status Trainer::status() const {
+    std::lock_guard lock(impl_->mu);
+    const Impl &im = *impl_;
+    Status s;
+    s.available = true;
+    s.session = im.session;
+    const uint64_t now = mono_ns();
+    if (im.step) {
+        s.phase = im.phase_at(now, &s.phase_left_s, &s.label);
+        s.step_id = im.step->id;
+        s.step_label = im.step->label;
+        s.instruction = im.step->instruction;
+        s.queue_pos = im.queue_pos + 1;
+        s.queue_len = im.queue.size();
+        s.frames_ok = now - im.last_frame_ns < kFramesTimeoutNs || s.phase == Status::Phase::Prep;
+    }
+    for (const auto &st : routine_.steps) {
+        const auto it = im.steps.find(st.id);
+        s.steps.push_back(it != im.steps.end() ? it->second : StepStatus{st.id, st.label, st.group});
+    }
+    s.correction_ready = im.correction_ready;
+    s.correction_active = im.correction_active;
+    s.correction_error = im.correction_error;
+    std::string why;
+    if (im.deps.python.empty() || !fs::exists(im.deps.python))
+        why = "Python with PyTorch not found (" + (im.deps.python.empty() ? std::string("not set") : im.deps.python) + ")";
+    else if (!fs::exists(im.deps.script))
+        why = "train_face.py not found";
+    s.cnn_available = why.empty();
+    s.cnn_unavailable = why;
+    s.cnn_running = im.cnn != nullptr;
+    s.cnn_progress = im.cnn_progress;
+    s.cnn_text = im.cnn_text;
+    s.cnn_model = im.cnn_model;
+    s.message = im.message;
+    return s;
+}
+
+void Trainer::set_correction_active(bool on) {
+    std::lock_guard lock(impl_->mu);
+    impl_->correction_active = on;
+}
+
+// ---- The correction: ridge regression from the base outputs to the labels ------------------------------------------
+
+namespace {
+
+// Solves A x = b for a symmetric positive definite A (n x n, row-major) with Cholesky, in place. False if singular.
+bool cholesky_solve(std::vector<double> &a, size_t n, std::vector<double> &b, size_t cols) {
+    for (size_t j = 0; j < n; j++) {
+        double d = a[j * n + j];
+        for (size_t k = 0; k < j; k++)
+            d -= a[j * n + k] * a[j * n + k];
+        if (d <= 1e-12)
+            return false;
+        d = std::sqrt(d);
+        a[j * n + j] = d;
+        for (size_t i = j + 1; i < n; i++) {
+            double s = a[i * n + j];
+            for (size_t k = 0; k < j; k++)
+                s -= a[i * n + k] * a[j * n + k];
+            a[i * n + j] = s / d;
+        }
+    }
+    for (size_t c = 0; c < cols; c++) {
+        for (size_t i = 0; i < n; i++) {   // L y = b
+            double s = b[i * cols + c];
+            for (size_t k = 0; k < i; k++)
+                s -= a[i * n + k] * b[k * cols + c];
+            b[i * cols + c] = s / a[i * n + i];
+        }
+        for (size_t i = n; i-- > 0;) {   // L^T x = y
+            double s = b[i * cols + c];
+            for (size_t k = i + 1; k < n; k++)
+                s -= a[k * n + i] * b[k * cols + c];
+            b[i * cols + c] = s / a[i * n + i];
+        }
+    }
+    return true;
+}
+
+}
+
+std::optional<json> Trainer::train_correction(std::string *error) {
+    const auto fail = [&](const std::string &m) {
+        if (error)
+            *error = m;
+        std::lock_guard lock(impl_->mu);
+        impl_->message = "Correction: " + m;
+        return std::optional<json>();
+    };
+    fs::path dir;
+    std::string session;
+    {
+        std::lock_guard lock(impl_->mu);
+        if (impl_->step)
+            return fail("stop the recording first");
+        dir = impl_->session_dir;
+        session = impl_->session;
+    }
+    if (dir.empty())
+        return fail("no session");
+    // The shapes that the routine covers are the outputs; every shape is an input.
+    std::vector<size_t> outs;
+    for (size_t i = 0; i < kShapeCount; i++)
+        for (const auto &s : routine_.steps)
+            if (s.targets.count(face::kShapes[i]) && s.targets.at(face::kShapes[i]) != 0) {
+                outs.push_back(i);
+                break;
+            }
+    const size_t D = kShapeCount + 1, K = outs.size();
+    std::vector<double> xtx(D * D, 0.0), xty(D * K, 0.0);
+    size_t n = 0, steps_used = 0;
+    std::vector<std::vector<float>> xs, ys;   // Kept for the error afterwards.
+    for (const auto &st : routine_.steps) {
+        const fs::path p = dir / ("step_" + st.id + ".bin");
+        FILE *f = fopen(p.c_str(), "rb");
+        if (!f)
+            continue;
+        char magic[8];
+        uint32_t wh[2];
+        if (fread(magic, 1, 8, f) != 8 || memcmp(magic, kMagic, 8) != 0 || fread(wh, 4, 2, f) != 2) {
+            fclose(f);
+            continue;
+        }
+        const size_t img = size_t(wh[0]) * wh[1];
+        steps_used++;
+        uint64_t t;
+        float lab[kShapeCount], base[kShapeCount];
+        while (fread(&t, 8, 1, f) == 1 && fread(lab, 4, kShapeCount, f) == kShapeCount &&
+               fread(base, 4, kShapeCount, f) == kShapeCount && fseek(f, long(img), SEEK_CUR) == 0) {
+            if (!std::all_of(base, base + kShapeCount, [](float v) { return std::isfinite(v); }))
+                continue;
+            double x[kShapeCount + 1];
+            for (size_t i = 0; i < kShapeCount; i++)
+                x[i] = base[i];
+            x[kShapeCount] = 1.0;
+            for (size_t a = 0; a < D; a++) {
+                for (size_t b = 0; b < D; b++)
+                    xtx[a * D + b] += x[a] * x[b];
+                for (size_t k = 0; k < K; k++)
+                    xty[a * K + k] += x[a] * lab[outs[k]];
+            }
+            xs.emplace_back(base, base + kShapeCount);
+            std::vector<float> y(K);
+            for (size_t k = 0; k < K; k++)
+                y[k] = lab[outs[k]];
+            ys.push_back(std::move(y));
+            n++;
+        }
+        fclose(f);
+    }
+    if (steps_used == 0)
+        return fail("no recorded steps");
+    if (n < 100)
+        return fail("not enough frames with face model values (" + std::to_string(n) +
+                    "); is the face model running while recording?");
+    // Ridge: shrink toward 0, scaled to the data, but not the bias.
+    double tr = 0;
+    for (size_t i = 0; i < kShapeCount; i++)
+        tr += xtx[i * D + i];
+    const double lambda = 0.02 * tr / double(kShapeCount) + 1e-6;
+    for (size_t i = 0; i < kShapeCount; i++)
+        xtx[i * D + i] += lambda;
+    if (!cholesky_solve(xtx, D, xty, K))
+        return fail("the recording does not have enough variation to solve");
+    // The error before (the base output itself) and after.
+    double err_before = 0, err_after = 0;
+    for (size_t s = 0; s < xs.size(); s++)
+        for (size_t k = 0; k < K; k++) {
+            double v = xty[kShapeCount * K + k];
+            for (size_t i = 0; i < kShapeCount; i++)
+                v += xty[i * K + k] * xs[s][i];
+            v = std::clamp(v, 0.0, 1.0);
+            err_after += std::fabs(v - ys[s][k]);
+            err_before += std::fabs(double(xs[s][outs[k]]) - ys[s][k]);
+        }
+    err_before /= double(xs.size() * K);
+    err_after /= double(xs.size() * K);
+
+    json inputs = json::array(), outputs = json::array(), weights = json::array();
+    for (const char *s : face::kShapes)
+        inputs.push_back(s);
+    for (size_t k = 0; k < K; k++) {
+        outputs.push_back(face::kShapes[outs[k]]);
+        for (size_t i = 0; i < D; i++)
+            weights.push_back(float(xty[i * K + k]));
+    }
+    const json corr = {{"enabled", true}, {"session", session}, {"inputs", inputs}, {"outputs", outputs},
+                       {"weights", weights}, {"mix", 1.0}, {"out_min", 0.0}, {"out_max", 1.0}};
+    write_text(dir / "correction.json", corr.dump());
+    {
+        std::lock_guard lock(impl_->mu);
+        impl_->correction_ready = true;
+        impl_->correction_error = float(err_after);
+        char buf[160];
+        snprintf(buf, sizeof(buf), "Correction trained on %zu frames: error %.3f -> %.3f", n, err_before, err_after);
+        impl_->message = buf;
+    }
+    LOG.info("training: correction for %zu shapes from %zu frames, mean error %.3f -> %.3f", K, n, err_before,
+             err_after);
+    return corr;
+}
+
+bool Trainer::train_cnn(int epochs, std::string *error) {
+    const Status st = status();
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    const auto fail = [&](const std::string &m) {
+        if (error)
+            *error = m;
+        im.message = "Model: " + m;
+        return false;
+    };
+    if (!st.cnn_available)
+        return fail(st.cnn_unavailable);
+    if (im.cnn)
+        return fail("already training");
+    if (im.step)
+        return fail("stop the recording first");
+    if (std::none_of(st.steps.begin(), st.steps.end(), [](const StepStatus &s) { return s.recorded; }))
+        return fail("record some steps first");
+    std::vector<std::string> argv = {"nice", "-n", "15", im.deps.python, im.deps.script.string(),
+                                     "--session", im.session_dir.string(), "--out", (im.session_dir / "model").string(),
+                                     "--threads", "4"};
+    if (epochs > 0) {
+        argv.push_back("--epochs");
+        argv.push_back(std::to_string(epochs));
+    }
+    Process::Options opt;
+    opt.stdout_pipe = true;
+    opt.stderr_file = (im.session_dir / "train.log").string();
+    auto p = std::make_unique<Process>();
+    std::string err;
+    if (!p->spawn(argv, opt, &err))
+        return fail("cannot start Python: " + err);
+    im.cnn = std::move(p);
+    im.cnn_out_buf.clear();
+    im.cnn_progress = 0;
+    im.cnn_text = "starting";
+    im.message = "Training the model; this takes a few minutes";
+    LOG.info("training: started %s", im.deps.script.c_str());
+    return true;
+}
+
+void Trainer::cancel_cnn() {
+    std::lock_guard lock(impl_->mu);
+    if (impl_->cnn) {
+        impl_->cnn->terminate(2000);
+        impl_->cnn.reset();
+        impl_->cnn_text = "cancelled";
+        impl_->message = "Model training cancelled";
+    }
+}
+
+std::optional<std::string> Trainer::install_cnn(std::string *error) {
+    std::lock_guard lock(impl_->mu);
+    Impl &im = *impl_;
+    const fs::path src = im.session_dir / "model" / "personal.onnx", desc = im.session_dir / "model" / "personal.json";
+    if (!fs::exists(src) || !fs::exists(desc)) {
+        if (error)
+            *error = "no trained model in this session";
+        return std::nullopt;
+    }
+    const std::string name = "personal-" + im.session + ".onnx";
+    std::error_code ec;
+    fs::create_directories(im.deps.models_dir, ec);
+    fs::copy_file(src, im.deps.models_dir / name, fs::copy_options::overwrite_existing, ec);
+    if (!ec)
+        fs::copy_file(desc, im.deps.models_dir / ("personal-" + im.session + ".json"),
+                      fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        if (error)
+            *error = "cannot copy the model: " + ec.message();
+        return std::nullopt;
+    }
+    im.message = "Installed " + name;
+    return name;
+}
+
+}

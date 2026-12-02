@@ -338,6 +338,11 @@
     "thread": "remap",
     "profiles_dir": "remap_profiles"
   },
+  "training": {
+    "enabled": true,
+    "python": "~/edge-inference/.venv/bin/python",
+    "speak": true
+  },
   "web": {
     "enabled": true,
     "thread": "web",

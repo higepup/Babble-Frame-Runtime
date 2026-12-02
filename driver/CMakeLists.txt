@@ -93,6 +93,13 @@ foreach(m IN LISTS BABBLE_PACKAGED_MODELS)
     list(APPEND BABBLE_RESOURCE_COMMANDS
         COMMAND ${CMAKE_COMMAND} -E copy ${runtime_res}/models/${m} ${BABBLE_OUT}/resources/runtime/models/${m})
 endforeach()
+# The personal face model trainer (PyTorch on the headset), which the runtime starts from the Train page.
+file(GLOB train_scripts ${CMAKE_CURRENT_SOURCE_DIR}/../tools/train/*.py)
+if(train_scripts)
+    list(APPEND BABBLE_RESOURCE_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${BABBLE_OUT}/resources/runtime/train
+        COMMAND ${CMAKE_COMMAND} -E copy ${train_scripts} ${BABBLE_OUT}/resources/runtime/train/)
+endif()
 
 # Use a separate target so that a relink of only the runtime also updates the folder.
 add_custom_target(babble_package ALL

@@ -76,7 +76,7 @@ void Dashboard::set_status(const Status &s) {
         s.log_file != status_.log_file || s.choice_hints != status_.choice_hints || s.capture != status_.capture ||
         s.update != status_.update || s.link.native != status_.link.native || s.link.osc != status_.link.osc ||
         s.link.more != status_.link.more || s.outputs != status_.outputs || s.pc_address != status_.pc_address ||
-        s.output_error != status_.output_error || s.cameras != status_.cameras)
+        s.output_error != status_.output_error || s.cameras != status_.cameras || s.train != status_.train)
         dirty_ = true;
     status_ = s;
 }
@@ -393,6 +393,8 @@ void Dashboard::run() {
             if (r.update)
                 update_request_ = true;
             std::lock_guard<std::mutex> lock(mutex_);
+            if (r.train)
+                train_requests_.push_back(*r.train);
             // Show string settings immediately, and let the main thread apply them.
             if (r.mouth_source && *r.mouth_source != status_.mouth_source) {
                 status_.mouth_source = *r.mouth_source;

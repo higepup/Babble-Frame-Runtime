@@ -509,6 +509,20 @@ bool WebUi::Impl::handle_api(Conn &c, const Request &r) {
             return unavailable(c, r, "the log");
         return reply_json(c, r, 200, {{"lines", deps.recent_logs(size_t(int_param(r, "n", 200, 1, 5000)))}});
     }
+    if (p == "/api/train") {
+        if (!deps.train_status)
+            return unavailable(c, r, "training");
+        if (get)
+            return reply_json(c, r, 200, deps.train_status());
+        if (r.method != "POST")
+            return method_not_allowed();
+        if (!body.is_object() || !body.contains("action") || !body["action"].is_string())
+            return reply_json(c, r, 400, error_json("expected {\"action\": ...}"));
+        const std::string err = deps.train_action(body["action"].get<std::string>());
+        if (!err.empty())
+            return reply_json(c, r, 400, error_json(err));
+        return reply_json(c, r, 200, {{"ok", true}});
+    }
     if (p == "/api/models") {
         if (!get)
             return method_not_allowed();
