@@ -58,6 +58,8 @@ add_library(babble_core STATIC
     src/model/babble_eye.cpp
     src/model/eye_kit.cpp
     src/model/babble_mono_face.cpp
+    src/model/model_spec.cpp
+    src/model/onnx_runner.cpp
     src/model/postprocess/face_post.cpp
     src/model/postprocess/one_euro.cpp
     src/model/steamvr_gaze.cpp
@@ -123,6 +125,20 @@ target_include_directories(babble_core
            ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/include
     SYSTEM PUBLIC ${THIRD_PARTY}/nlohmann_json/single_include ${THIRD_PARTY}/openvr ${THIRD_PARTY}/stb)
 target_compile_options(babble_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
+# ONNX Runtime for custom ONNX face models. Only its headers are needed to build: the runtime loads the library at
+# run time (dlopen), and the driver package gets a copy of it next to babble-runtime (see driver/CMakeLists.txt).
+# The folder has include/ and lib/libonnxruntime.so (from Microsoft's Microsoft.ML.OnnxRuntime NuGet package).
+set(BABBLE_ONNXRUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../onnxruntime" CACHE PATH
+    "ONNX Runtime folder with include/ and lib/ (optional: without it, ONNX models are not supported)")
+if(EXISTS "${BABBLE_ONNXRUNTIME_DIR}/include/onnxruntime_c_api.h")
+    message(STATUS "ONNX Runtime headers: ${BABBLE_ONNXRUNTIME_DIR}/include")
+    target_include_directories(babble_core SYSTEM PRIVATE ${BABBLE_ONNXRUNTIME_DIR}/include)
+    # The build tree's copy, so the tests find the library without a package.
+    set_source_files_properties(src/model/onnx_runner.cpp PROPERTIES
+        COMPILE_DEFINITIONS "BABBLE_ONNXRUNTIME_LIB_DIR=\"${BABBLE_ONNXRUNTIME_DIR}/lib\"")
+else()
+    message(STATUS "ONNX Runtime not found at ${BABBLE_ONNXRUNTIME_DIR}: custom ONNX models are not supported")
+endif()
 add_dependencies(babble_core babble_version)   # This target makes generated/babble_version.h.
 target_link_libraries(babble_core PUBLIC pthread ${CMAKE_DL_LIBS}
     executorch extension_module_static extension_tensor extension_threadpool
@@ -204,6 +220,9 @@ if(BABBLE_TESTS)
         tests/test_runtime_updater.cpp
         tests/test_remap.cpp
         tests/test_remap_plan.cpp
+        tests/test_model_spec.cpp
+        tests/test_onnx_runner.cpp
+        tests/test_custom_face_model.cpp
         tests/test_osc_router.cpp
         tests/test_web.cpp
     )

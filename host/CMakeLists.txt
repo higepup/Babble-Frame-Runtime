@@ -40,7 +40,15 @@ add_library(babble_host_core STATIC
     ${RT}/src/sink/osc.cpp
     ${RT}/src/sink/osc_sink.cpp
     ${RT}/src/model/postprocess/one_euro.cpp
+    ${RT}/src/model/model_spec.cpp
+    ${RT}/src/model/onnx_runner.cpp
 )
+# ONNX Runtime headers (the folder next to the repository, as on the device); the x86 library is optional, and the
+# ONNX tests skip without it.
+set(BABBLE_ONNXRUNTIME_DIR "${ROOT}/../onnxruntime-1.32.0" CACHE PATH "ONNX Runtime folder with include/ and lib/")
+if(EXISTS "${BABBLE_ONNXRUNTIME_DIR}/include/onnxruntime_c_api.h")
+    target_include_directories(babble_host_core SYSTEM PRIVATE ${BABBLE_ONNXRUNTIME_DIR}/include)
+endif()
 # The new modules add their sources here (each list file is optional while the module is being written).
 foreach(mod remap osc_router web)
     file(GLOB mod_src CONFIGURE_DEPENDS ${RT}/src/${mod}/*.cpp)
@@ -62,7 +70,7 @@ target_link_libraries(babble_sim PRIVATE babble_host_core)
 
 enable_testing()
 file(GLOB host_tests CONFIGURE_DEPENDS ${RT}/tests/test_remap*.cpp ${RT}/tests/test_osc_router*.cpp
-     ${RT}/tests/test_web*.cpp)
+     ${RT}/tests/test_web*.cpp ${RT}/tests/test_model_spec.cpp ${RT}/tests/test_onnx_runner.cpp)
 add_executable(babble_host_tests ${RT}/tests/main.cpp ${host_tests} ${RT}/tests/test_mailbox.cpp
                ${RT}/tests/test_rate_limiter.cpp)
 target_include_directories(babble_host_tests PRIVATE SYSTEM ${THIRD_PARTY}/doctest)

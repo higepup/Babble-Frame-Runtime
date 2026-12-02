@@ -53,6 +53,23 @@ foreach(plugin IN LISTS BABBLE_PLUGINS)
         COMMAND ${CMAKE_COMMAND} -E rename ${dst}.new ${dst})
 endforeach()
 
+# ONNX Runtime for custom ONNX face models, copied next to babble-runtime under its soname (the runtime loads it at
+# run time, so a build without it still works; only ONNX models then fail to load).
+if(NOT DEFINED BABBLE_ONNXRUNTIME_DIR)
+    set(BABBLE_ONNXRUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../onnxruntime")
+endif()
+set(BABBLE_ONNXRUNTIME_COMMANDS)
+if(EXISTS "${BABBLE_ONNXRUNTIME_DIR}/lib/libonnxruntime.so")
+    set(ort_dst ${BABBLE_OUT}/bin/${BABBLE_PLATFORM}/libonnxruntime.so.1)
+    list(APPEND BABBLE_ONNXRUNTIME_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BABBLE_ONNXRUNTIME_DIR}/lib/libonnxruntime.so ${ort_dst})
+    if(EXISTS "${BABBLE_ONNXRUNTIME_DIR}/LICENSE")
+        list(APPEND BABBLE_ONNXRUNTIME_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${BABBLE_ONNXRUNTIME_DIR}/LICENSE
+                ${BABBLE_OUT}/bin/${BABBLE_PLATFORM}/libonnxruntime.LICENSE.txt)
+    endif()
+endif()
+
 # Package only the runtime resources and models that the pipelines of the profile load.
 set(runtime_res ${CMAKE_CURRENT_SOURCE_DIR}/../runtime/resources)
 set(BABBLE_PACKAGED_MODELS eye_kit_stage1_fp16.pte eye_kit_stage2_fp16.pte face_mono_224_fp16.pte)
@@ -98,6 +115,7 @@ add_custom_target(babble_package ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/openvr/lib/linuxarm64/libopenvr_api.so
         ${BABBLE_OUT}/bin/${BABBLE_PLATFORM}/libopenvr_api.so
+    ${BABBLE_ONNXRUNTIME_COMMANDS}
     ${BABBLE_PLUGIN_COMMANDS}
     DEPENDS driver_babble babble_runtime babble_setup babble_version
     VERBATIM)

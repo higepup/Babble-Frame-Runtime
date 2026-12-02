@@ -48,6 +48,8 @@ public:
     virtual const std::string &name() const = 0;
     // Return false if the pipeline does not have the option or does not accept the value.
     virtual bool set_option(const std::string &key, const nlohmann::json &value) { return false; }
+    // Extra status for the web UI (for example which model runs), or null.
+    virtual nlohmann::json info() const { return nullptr; }
 };
 
 struct PipelineDeps {

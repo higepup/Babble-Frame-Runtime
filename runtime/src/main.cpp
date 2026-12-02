@@ -943,8 +943,11 @@ int main(int argc, char **argv) {
                                      {"streaming", s.src->streaming()},
                                      {"tracking", s.src->tracking()},
                                      {"camera_fps", s.src->camera_fps()}};
-        for (auto &p : pipelines)
+        for (auto &p : pipelines) {
             st["pipelines"][p->name()] = {{"source", p->source()}, {"processed", p->processed()}};
+            if (json info = p->info(); !info.is_null())
+                st["pipelines"][p->name()]["info"] = std::move(info);
+        }
         for (auto &k : sinks)
             st["sinks"].push_back({{"name", k.name}, {"output", k.output}, {"running", k.running}});
         st["remap_updates"] = remap_stage.updates();
@@ -996,6 +999,7 @@ int main(int argc, char **argv) {
             return std::string();
         };
         d.recent_logs = [](size_t n) { return log::recent(n); };
+        d.models_dir = paths::config_dir() / "models";   // Where the face pipeline looks for custom models.
         d.runtime_status = [web_shared] {
             std::lock_guard lock(web_shared->mutex);
             return web_shared->status;

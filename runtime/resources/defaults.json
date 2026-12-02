@@ -212,6 +212,9 @@
       "from": "face",
       "thread": "infM",
       "model": "face_mono_224_fp16.pte",
+      "model_source": "builtin",
+      "custom_model": "",
+      "custom": {},
       "roi": [],
       "gain": 1.0,
       "rotate": 0,
@@ -416,6 +419,14 @@
         "hint": "Lower rates save battery.",
         "unit": "Hz",
         "options": [30, 60, 90, 120]
+      },
+      {
+        "id": "/pipelines/face/model_source",
+        "page": "mouth",
+        "label": "Face Model",
+        "hint": "Built-in is the Babble face model. Custom runs your own .onnx or .pte model from the models folder (choose it in the tuning web UI).",
+        "options": ["builtin", "custom"],
+        "labels": ["Built-in", "Custom"]
       },
       {
         "id": "/sources/eye/rate_divisor",
