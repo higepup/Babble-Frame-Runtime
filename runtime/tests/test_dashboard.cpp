@@ -246,6 +246,42 @@ TEST_CASE("the diagnostics page switches verbose logging and asks for a file") {
     CHECK(view.page() == DashboardView::Page::Settings);
 }
 
+TEST_CASE("the tuning web UI row has an Open button only while the web UI runs") {
+    DashboardView view;
+    REQUIRE(view.load_fonts(kFonts));
+    Canvas c(DashboardView::kWidth, DashboardView::kHeight);
+    auto choices = rates();
+    Choice web{kWebEnabledId, "Tuning Web UI", "The browser UI on port 8099.", "", {0, 1}, 1};
+    web.boolean = true;
+    web.page = ChoicePage::Diagnostics;
+    choices.push_back(web);
+    Status s{true, Worn::Yes, on(Health::Working, 120), on(Health::Working, 90)};
+    view.set_page(DashboardView::Page::Diagnostics);
+    // The row is the third on the page, after verbose logging and the report; the button is left of the switch.
+    const float row = 160 + 2 * 112;
+    const Point open{DashboardView::kWidth - 56.f - 92 - 24 - 8 - 30, row + 28 - 6 + 32};
+    const Point sw{DashboardView::kWidth - 56.f - 46, row + 56};
+
+    view.render(c, s, choices, std::nullopt);   // No URL: the web UI is not running.
+    CHECK_FALSE(view.click(open).open_web);
+
+    s.web_url = "http://localhost:8099/";
+    s.choice_hints[kWebEnabledId] = "Open here, or from a PC run: babble ui (SSH tunnel to port 8099).";
+    view.render(c, s, choices, std::nullopt);
+    const auto r = view.click(open);
+    CHECK(r.open_web);
+    CHECK_FALSE(r.setting);
+    // The switch still turns the web UI off.
+    const auto off = view.click(sw);
+    REQUIRE(off.setting);
+    CHECK(off.setting->second == 0);
+    CHECK_FALSE(off.open_web);
+
+    choices[2].value = 0;   // Switched off: no button, even if a URL is still known.
+    view.render(c, s, choices, std::nullopt);
+    CHECK_FALSE(view.click(open).open_web);
+}
+
 TEST_CASE("the dataset capture row: hidden, or its button and Remove by state") {
     DashboardView view;
     REQUIRE(view.load_fonts(kFonts));

@@ -76,7 +76,8 @@ void Dashboard::set_status(const Status &s) {
         s.log_file != status_.log_file || s.choice_hints != status_.choice_hints || s.capture != status_.capture ||
         s.update != status_.update || s.link.native != status_.link.native || s.link.osc != status_.link.osc ||
         s.link.more != status_.link.more || s.outputs != status_.outputs || s.pc_address != status_.pc_address ||
-        s.output_error != status_.output_error || s.cameras != status_.cameras || s.train != status_.train)
+        s.output_error != status_.output_error || s.cameras != status_.cameras || s.train != status_.train ||
+        s.web_url != status_.web_url)
         dirty_ = true;
     status_ = s;
 }
@@ -391,6 +392,8 @@ void Dashboard::run() {
                 verbose_request_ = *r.verbose ? 1 : 0;
             if (r.write_diagnostics)
                 diagnostics_request_ = true;
+            if (r.open_web)
+                open_web_request_ = true;
             if (r.opened_diagnostics)
                 capture_check_request_ = true;
             if (r.capture != DashboardView::ClickResult::CaptureAction::None)

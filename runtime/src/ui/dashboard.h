@@ -63,6 +63,8 @@ public:
     // Returns 1 for verbose logging on, 0 for off, or -1 for no change.
     int take_verbose_request() { return verbose_request_.exchange(-1); }
     bool take_diagnostics_request() { return diagnostics_request_.exchange(false); }
+    // Returns true one time for each click on the Open button of the tuning web UI row.
+    bool take_open_web_request() { return open_web_request_.exchange(false); }
     // Returns the button that the user clicked on the dataset capture row, or None.
     DashboardView::ClickResult::CaptureAction take_capture_request() {
         return DashboardView::ClickResult::CaptureAction(capture_request_.exchange(0));
@@ -106,6 +108,7 @@ private:
     std::atomic<bool> camera_refresh_request_{false};
     std::atomic<int> verbose_request_{-1};
     std::atomic<bool> diagnostics_request_{false};
+    std::atomic<bool> open_web_request_{false};
     std::atomic<int> capture_request_{0};
     std::atomic<bool> capture_check_request_{false};
     std::atomic<bool> update_request_{false};
