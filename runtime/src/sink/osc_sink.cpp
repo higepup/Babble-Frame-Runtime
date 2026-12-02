@@ -2,6 +2,7 @@
 
 #include "core/clock.h"
 #include "core/log.h"
+#include "osc_router/osc_router.h"
 #include "sink/osc.h"
 #include "state/expression_state.h"
 
@@ -22,6 +23,19 @@ namespace babble {
 
 namespace {
 constexpr size_t kMaxDatagram = 1400;   // This is less than a 1500-byte MTU, so the network does not fragment it.
+
+// The "ip:port" text of a destination for the OSC monitor, cached per thread because each sink has its own thread.
+const std::string &dest_text(const sockaddr_in &to) {
+    thread_local sockaddr_in last{};
+    thread_local std::string text;
+    if (text.empty() || last.sin_addr.s_addr != to.sin_addr.s_addr || last.sin_port != to.sin_port) {
+        char ip[INET_ADDRSTRLEN] = "?";
+        inet_ntop(AF_INET, &to.sin_addr, ip, sizeof(ip));
+        text = std::string(ip) + ":" + std::to_string(ntohs(to.sin_port));
+        last = to;
+    }
+    return text;
+}
 }
 
 SharedSocket::~SharedSocket() {
@@ -213,6 +227,7 @@ void OscSink::run() {
                 if (nm.size() > 4 && (nm.ends_with("EyeX") || nm.ends_with("EyeY")))
                     v = v * 2.0f - 1.0f;
                 send(addresses[i], v);
+                oscr::monitor().record(name_, dest_text(dest_), addresses[i], v, nm);
                 continue;
             }
             const Signal &s = snap.signals[i];
@@ -220,6 +235,7 @@ void OscSink::run() {
                 continue;   // The signal has no value or did not change after the last send.
             last_sent_t[i] = s.t_ns;
             send(addresses[i], s.value);
+            oscr::monitor().record(name_, dest_text(dest_), addresses[i], s.value, snap.names[i]);
         }
         flush();
         via_.reset();   // Do not keep the socket of a path open between batches.

@@ -6,6 +6,8 @@
 // Mappings from an expression over the mapped signals to an OSC address. Built-in layouts:
 //   "baballonia"  the Baballonia format that the VRCFT Babble module reads (the same as the existing babble_osc sink)
 //   "vrcft_v2"    VRChat avatar parameters in the VRCFaceTracking v2 names (/avatar/parameters/FT/v2/...)
+//   "vrcft_v2_binary"  the same parameters as binary-encoded bools (Name1, Name2, Name4, ..., NameNegative); the eye
+//                 gaze stays float
 //   "etvr"        EyeTrackVR / legacy eye parameters (/avatar/parameters/LeftEyeX, ...)
 //   "resonite"    plain addresses for Resonite OSC receivers or other apps (/babble/face/<name>, /babble/eye/<name>)
 //   "passthrough" every signal of the group as <prefix>/<signal name>
@@ -35,6 +37,8 @@ const char *to_string(Group g);
 std::optional<Group> group_from_string(const std::string &s);
 // Eye: names that contain "Eye" (LeftEyeLid, RightEyeX, ...) or start with "Pupil"/"Gaze". Face: everything else.
 Group classify(std::string_view signal);
+// The signal names that the runtime's pipelines produce (eye signals and the Baballonia face shapes).
+const std::vector<std::string> &known_signals();
 
 // An expression is one of:
 //   "<signal>"            a signal value
@@ -53,8 +57,12 @@ std::shared_ptr<const Expr> parse_expr(const std::string &text, std::string *err
 // Returns nullopt if a signal that the expression reads has no value yet.
 std::optional<float> eval(const Expr &e, const std::map<std::string, float, std::less<>> &values);
 std::vector<std::string> expr_signals(const Expr &e);   // The signal names that the expression reads.
+std::string to_string(const Expr &e);                    // The canonical text of an expression.
 
-enum class ValueType { Float, Bool, Int };   // Bool sends T/F with threshold 0.5. Int sends round(v).
+// Bool sends T/F with threshold 0.5. Int sends round(v). Binary sends one bool of VRCFaceTracking's binary parameter
+// encoding: Mapping::bit 0..7 is bit `bit` of int(|v| * 2^bits) (all bits true for |v| ~ 1), and bit -1 is the
+// "Negative" flag (v < 0).
+enum class ValueType { Float, Bool, Int, Binary };
 const char *to_string(ValueType t);
 std::optional<ValueType> value_type_from_string(const std::string &s);
 
@@ -63,10 +71,14 @@ struct Mapping {
     std::string expr;         // See parse_expr.
     float scale = 1, offset = 0;   // value * scale + offset after the expression.
     ValueType type = ValueType::Float;
+    int bit = 0, bits = 4;    // Binary only: the bit index (-1 = the negative flag) and the number of bits (1..8).
     bool operator==(const Mapping &) const = default;
 };
 nlohmann::json to_json(const Mapping &m);
 std::optional<Mapping> mapping_from_json(const nlohmann::json &j, std::string *error = nullptr);
+// True for an OSC address that a receiver can match: '/' then printable ASCII without ' ', '#', '*', ',', '?', '[',
+// ']', '{', '}', and no empty part. "{prefix}" must be replaced before this check.
+bool valid_osc_address(std::string_view address);
 
 struct LayoutInfo {
     std::string id, label, description;
@@ -77,6 +89,12 @@ std::vector<LayoutInfo> layouts();   // The built-in layouts, without "custom".
 // The mappings of a built-in layout for the signals in `available` (for passthrough), filtered by group.
 // Returns an empty list for an unknown id.
 std::vector<Mapping> layout_mappings(const std::string &id, Group group, const std::vector<std::string> &available);
+// The same with the bit count for "vrcft_v2_binary" (1..8; the other overload uses 4).
+std::vector<Mapping> layout_mappings(const std::string &id, Group group, const std::vector<std::string> &available,
+                                     int binary_bits);
+// The group of a mapping: Eye or Face if every signal that it reads is in that group, All if it reads both or none.
+// A route of group Eye or Face sends the mappings of its group and the ones that read no signal.
+Group mapping_group(const Mapping &m);
 
 struct Route {
     std::string id;                // Unique, [a-z0-9_-]+.
@@ -92,8 +110,16 @@ struct Route {
     double max_rate_hz = 0;        // 0 = send on every update.
     bool only_changed = true;      // Skip values that did not change since the last send.
     double keepalive_s = 1.0;      // Send every value again at this interval even if unchanged (0 = off).
+    int binary_bits = 4;           // The bits per parameter for "vrcft_v2_binary" (1..8); must match the avatar.
     bool operator==(const Route &) const = default;
 };
+// Returns false with *error if a field is invalid (id, host, port, layout, mappings, rates).
+bool validate(const Route &r, std::string *error = nullptr);
+// The prefix that a route uses: its own, or the layout's default.
+std::string effective_prefix(const Route &r);
+// The full mapping list of a route: the layout's mappings (or the custom list) and the extra custom mappings,
+// filtered by the group, with "{prefix}" replaced. A later mapping replaces an earlier one with the same address.
+std::vector<Mapping> route_mappings(const Route &r, const std::vector<std::string> &available);
 // Describes every Route field for the UI, in the same format as remap::param_schema().
 nlohmann::json route_schema();
 
@@ -149,6 +175,8 @@ private:
 Monitor &monitor();   // The process-wide monitor.
 
 // Config type "osc_router": cfg["routes"] is an array of Route objects. It reads the mapped ExpressionState.
+// Without "routes" it uses default_routes(). Other keys: "thread" (the thread key, default "osc") and "listen" (UDP
+// ports that the monitor listens on while the sink runs, e.g. [9001]).
 class RouterSink : public ISink {
 public:
     RouterSink(const nlohmann::json &cfg, SinkDeps deps);
