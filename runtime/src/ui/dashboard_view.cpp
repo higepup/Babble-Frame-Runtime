@@ -1287,7 +1287,8 @@ float DashboardView::draw_wrapped(Canvas &c, const Font &f, float x, float y, fl
 void DashboardView::render_train(Canvas &c, const Status &s) {
     const TrainView &t = s.train;
     const float W = float(c.width());
-    render_back(c, "Train Face");
+    // The open recording set is in the title; the buttons at the right leave about 420 px for it.
+    render_back(c, fit(medium_, t.set.empty() ? std::string("Train Face") : "Train Face: " + t.set, 32, 420).c_str());
     if (train_recording(t)) {
         render_train_recording(c, t);
         return;
@@ -1297,7 +1298,7 @@ void DashboardView::render_train(Canvas &c, const Status &s) {
     const bool missing = std::any_of(t.steps.begin(), t.steps.end(), [](const TrainStep &st) { return !st.recorded; });
     float right = W - kMargin;
     for (const auto &[label, action, primary] :
-         {std::tuple<const char *, const char *, bool>{"New Session", "new_session", false},
+         {std::tuple<const char *, const char *, bool>{"Save Copy", "copy_set:", false},
           {"Record Missing", "record_missing", any && missing},
           {"Record All", "record_all", !any}}) {
         const Rect r = render_button(c, right, 42, label, primary);

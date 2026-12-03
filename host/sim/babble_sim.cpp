@@ -388,8 +388,9 @@ int main(int argc, char **argv) {
     tdeps.python = getenv("BABBLE_SIM_PYTHON") ? getenv("BABBLE_SIM_PYTHON") : "";
     tdeps.models_dir = std::filesystem::path(config_dir) / "models";
     tdeps.speak = false;
+    tdeps.base_model = [] { return std::string("builtin:simulated face"); };
     train::Trainer trainer(tdeps);
-    trainer.open_session("");
+    trainer.open_set("");
     deps.train_status = [&trainer] {
         json j = train::to_json(trainer.status());
         j["routine"] = train::to_json(trainer.routine());
@@ -412,34 +413,63 @@ int main(int argc, char **argv) {
             else
                 p.correction.enabled = false;
             stage.set_profile(p);
-            trainer.set_correction_active(c.has_value());
+            trainer.set_correction_active(c.has_value(), c ? c->model : std::string());
         };
+        const auto use_corr = [&](const std::string &id) {
+            const auto j = id.empty() ? std::nullopt : trainer.load_correction(id, &err);
+            if (!j && err.empty())
+                err = "train a correction first";
+            if (j)
+                set_corr(remap::face_correction_from_json(*j));
+            return j.has_value();
+        };
+        const size_t colon = a.find(':');
+        const std::string verb = a.substr(0, colon), arg = colon == std::string::npos ? "" : a.substr(colon + 1);
         bool ok = true;
-        if (a == "record_all")
+        if (verb == "record_all")
             ok = trainer.record_all(&err);
-        else if (a == "record_missing")
+        else if (verb == "record_missing")
             ok = trainer.record_missing(&err);
-        else if (a.rfind("record:", 0) == 0)
-            ok = trainer.record(split(a.substr(7)), &err);
-        else if (a == "stop")
+        else if (verb == "record")
+            ok = trainer.record(split(arg), &err);
+        else if (verb == "stop")
             trainer.stop_recording();
-        else if (a.rfind("forget:", 0) == 0)
-            for (const auto &id : split(a.substr(7)))
+        else if (verb == "forget")
+            for (const auto &id : split(arg))
                 trainer.forget(id);
-        else if (a == "new_session")
-            ok = trainer.new_session(&err);
-        else if (a == "train_correction" || a == "train_and_use_correction" || a == "use_correction") {
-            auto c = trainer.train_correction(&err);
-            ok = c.has_value();
-            if (ok && a != "train_correction")
-                set_corr(remap::face_correction_from_json(*c));
-        } else if (a == "remove_correction")
+        else if (verb == "open_set")
+            ok = trainer.open_set(arg, &err);
+        else if (verb == "new_set")
+            ok = trainer.create_set(arg, &err);
+        else if (verb == "copy_set")
+            ok = trainer.copy_set(arg, &err);
+        else if (verb == "rename_set")
+            ok = trainer.rename_set(arg, &err);
+        else if (verb == "delete_set")
+            ok = trainer.delete_set(arg, &err);
+        else if (verb == "train_correction" || verb == "train_and_use_correction") {
+            auto t = trainer.train_correction(&err);
+            ok = t.has_value();
+            if (ok && verb != "train_correction")
+                set_corr(remap::face_correction_from_json(t->correction));
+        } else if (verb == "use_correction")
+            ok = use_corr(trainer.latest_model("correction"));
+        else if (verb == "use_model" && !arg.empty() && trainer.model(arg) && trainer.model(arg)->kind == "correction")
+            ok = use_corr(arg);
+        else if (verb == "remove_correction")
             set_corr(std::nullopt);
-        else if (a == "train_model")
+        else if (verb == "train_model")
             ok = trainer.train_cnn(3, &err);
-        else if (a == "cancel_model")
+        else if (verb == "cancel_model")
             trainer.cancel_cnn();
-        else
+        else if (verb == "rename_model") {
+            const size_t c2 = arg.find(':');
+            ok = c2 != std::string::npos && trainer.rename_model(arg.substr(0, c2), arg.substr(c2 + 1), &err);
+        } else if (verb == "delete_model") {
+            if (stage.profile().correction.enabled && stage.profile().correction.model == arg)
+                set_corr(std::nullopt);
+            ok = trainer.delete_model(arg, &err);
+        } else
             return "not in the simulator: " + a;
         return ok ? std::string() : err;
     };

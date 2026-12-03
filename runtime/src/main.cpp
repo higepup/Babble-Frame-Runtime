@@ -514,6 +514,8 @@ int main(int argc, char **argv) {
     frame_taps.push_back(preview.get());
     // Personal face training: records the face camera while it prompts the user (see train/trainer.h).
     std::unique_ptr<train::Trainer> trainer;
+    // The face model that runs now ("builtin:<file>" or "custom:<file>"), for the trainer; set once the pipelines exist.
+    std::function<std::string()> face_model_id;
     if (const json tcfg = cfg.value("training", json::object());
         tcfg.value("enabled", true) && section(cfg, "pipelines").contains("face")) {
         train::TrainerDeps td;
@@ -527,9 +529,10 @@ int main(int argc, char **argv) {
         td.python = py;
         td.models_dir = paths::config_dir() / "models";
         td.speak = tcfg.value("speak", true);
+        td.base_model = [&face_model_id] { return face_model_id ? face_model_id() : std::string(); };
         trainer = std::make_unique<train::Trainer>(std::move(td));
         std::string err;
-        if (!trainer->open_session("", &err))
+        if (!trainer->open_set("", &err))
             LOG.warn("training: %s", err.c_str());
         frame_taps.push_back(trainer.get());
     }
@@ -556,6 +559,14 @@ int main(int argc, char **argv) {
         else
             LOG.error("pipeline %s: not started", it.key().c_str());
     }
+    for (auto &p : pipelines)
+        if (p->name() == "face")
+            face_model_id = [fp = p.get()] {
+                const json info = fp->info();
+                if (!info.is_object() || !info.contains("model"))
+                    return std::string();
+                return info.value("active", "builtin") + ":" + info.value("model", "");
+            };
 
     struct SourceEntry {
         std::string name;
@@ -1009,63 +1020,100 @@ int main(int argc, char **argv) {
             }
             return out;
         };
+        // A correction adjusts the built-in face model's outputs, so turning one on switches back to that model.
         const auto set_correction = [&](std::optional<remap::FaceCorrection> c) {
             remap::Profile p = remap_stage.profile();
-            if (c)
+            if (c) {
                 p.correction = std::move(*c);
-            else
+                apply_setting("/pipelines/face/model_source", "builtin", origin);
+            } else {
                 p.correction.enabled = false;
+            }
             remap_stage.set_profile(std::move(p));   // web_tick saves the profile a moment later.
         };
-        bool ok = true;
-        if (action == "record_all") {
-            ok = trainer->record_all(&err);
-        } else if (action == "record_missing") {
-            ok = trainer->record_missing(&err);
-        } else if (action.rfind("record:", 0) == 0) {
-            ok = trainer->record(split(action.substr(7)), &err);
-        } else if (action == "stop") {
-            trainer->stop_recording();
-        } else if (action.rfind("forget:", 0) == 0) {
-            for (const auto &id : split(action.substr(7)))
-                trainer->forget(id);
-        } else if (action == "new_session") {
-            ok = trainer->new_session(&err);
-        } else if (action.rfind("open_session:", 0) == 0) {
-            ok = trainer->open_session(action.substr(13), &err);
-        } else if (action == "train_correction" || action == "train_and_use_correction") {
-            auto c = trainer->train_correction(&err);
-            ok = c.has_value();
-            if (ok && action == "train_and_use_correction")
-                set_correction(remap::face_correction_from_json(*c));
-        } else if (action == "use_correction") {
-            const json j = [&] {
-                std::ifstream f(paths::data_dir() / "training" / trainer->status().session / "correction.json");
-                return f ? json::parse(f, nullptr, false) : json();
-            }();
-            auto c = j.is_object() ? remap::face_correction_from_json(j, &err) : std::nullopt;
-            ok = c.has_value();
-            if (ok)
-                set_correction(std::move(c));
-            else if (err.empty())
-                err = "train the correction first";
-        } else if (action == "remove_correction") {
-            set_correction(std::nullopt);
-        } else if (action == "train_model") {
-            ok = trainer->train_cnn(0, &err);
-        } else if (action == "cancel_model") {
-            trainer->cancel_cnn();
-        } else if (action == "use_model") {
-            auto name = trainer->install_cnn(&err);
-            ok = name.has_value();
-            if (ok) {
-                // The correction was trained on the other model's outputs, so it does not fit the new one.
-                set_correction(std::nullopt);
-                apply_setting("/pipelines/face/custom_model", *name, origin);
-                apply_setting("/pipelines/face/model_source", "custom", origin);
+        // "verb:argument"; the argument may hold ':' (a model's new name).
+        const size_t colon = action.find(':');
+        const std::string verb = action.substr(0, colon);
+        const std::string arg = colon == std::string::npos ? std::string() : action.substr(colon + 1);
+        const auto use_correction = [&](const std::string &id) {
+            if (id.empty()) {
+                err = "train a correction from this set first";
+                return false;
             }
-        } else if (action == "use_builtin_model") {
+            const auto j = trainer->load_correction(id, &err);
+            auto c = j ? remap::face_correction_from_json(*j, &err) : std::nullopt;
+            if (c)
+                set_correction(std::move(c));
+            return c.has_value();
+        };
+        const auto use_personal = [&](const std::string &id) {
+            if (id.empty()) {
+                err = "train a personal model from this set first";
+                return false;
+            }
+            auto name = trainer->install_personal(id, &err);
+            if (!name)
+                return false;
+            // Corrections are for the built-in model only.
+            set_correction(std::nullopt);
+            apply_setting("/pipelines/face/custom_model", *name, origin);
+            apply_setting("/pipelines/face/model_source", "custom", origin);
+            return true;
+        };
+        bool ok = true;
+        if (verb == "record_all") {
+            ok = trainer->record_all(&err);
+        } else if (verb == "record_missing") {
+            ok = trainer->record_missing(&err);
+        } else if (verb == "record") {
+            ok = trainer->record(split(arg), &err);
+        } else if (verb == "stop") {
+            trainer->stop_recording();
+        } else if (verb == "forget") {
+            for (const auto &id : split(arg))
+                trainer->forget(id);
+        } else if (verb == "open_set") {
+            ok = trainer->open_set(arg, &err);
+        } else if (verb == "new_set") {
+            ok = trainer->create_set(arg, &err);
+        } else if (verb == "copy_set") {
+            ok = trainer->copy_set(arg, &err);
+        } else if (verb == "rename_set") {
+            ok = trainer->rename_set(arg, &err);
+        } else if (verb == "delete_set") {
+            ok = trainer->delete_set(arg, &err);
+        } else if (verb == "train_correction" || verb == "train_and_use_correction") {
+            auto t = trainer->train_correction(&err);
+            ok = t.has_value();
+            if (ok && verb == "train_and_use_correction")
+                set_correction(remap::face_correction_from_json(t->correction));
+        } else if (verb == "use_correction") {   // The newest of the open set, as on the dashboard.
+            ok = use_correction(trainer->latest_model("correction"));
+        } else if (verb == "remove_correction") {
+            set_correction(std::nullopt);
+        } else if (verb == "train_model") {
+            ok = trainer->train_cnn(0, &err);
+        } else if (verb == "cancel_model") {
+            trainer->cancel_cnn();
+        } else if (verb == "use_model") {   // A library model by id, or the open set's newest personal model.
+            const auto m = arg.empty() ? std::nullopt : trainer->model(arg);
+            if (!arg.empty() && !m) {
+                ok = false;
+                err = "no model " + arg + " in the library";
+            } else if (m && m->kind == "correction") {
+                ok = use_correction(arg);
+            } else {
+                ok = use_personal(arg.empty() ? trainer->latest_model("personal") : arg);
+            }
+        } else if (verb == "use_builtin_model") {
             apply_setting("/pipelines/face/model_source", "builtin", origin);
+        } else if (verb == "rename_model") {   // rename_model:<id>:<name>
+            const size_t c2 = arg.find(':');
+            ok = c2 != std::string::npos && trainer->rename_model(arg.substr(0, c2), arg.substr(c2 + 1), &err);
+        } else if (verb == "delete_model") {
+            if (remap_stage.profile().correction.enabled && remap_stage.profile().correction.model == arg)
+                set_correction(std::nullopt);
+            ok = trainer->delete_model(arg, &err);
         } else {
             ok = false;
             err = "unknown training action " + action;
@@ -1217,8 +1265,16 @@ int main(int argc, char **argv) {
             train_action(a, Origin::Web);
         if (trainer) {
             trainer->tick(mono_ns());
+            // Corrections are for the built-in model only: switching to a personal model (from any page) turns the
+            // correction off.
+            if (remap_stage.profile().correction.enabled &&
+                cfg.value(json::json_pointer("/pipelines/face/model_source"), std::string("builtin")) == "custom") {
+                remap::Profile p = remap_stage.profile();
+                p.correction.enabled = false;
+                remap_stage.set_profile(std::move(p));
+            }
             const auto &c = remap_stage.profile().correction;
-            trainer->set_correction_active(c.enabled && c.session == trainer->status().session);
+            trainer->set_correction_active(c.enabled, c.model);
         }
         if (web_ui) {
             refresh_web_settings();
@@ -1824,6 +1880,7 @@ int main(int argc, char **argv) {
                 tv.queue_pos = ts.queue_pos ? ts.queue_pos - 1 : 0;   // The page counts from 0, the trainer from 1.
                 tv.queue_len = ts.queue_len;
                 tv.frames_ok = ts.frames_ok;
+                tv.set = ts.set;
                 for (const auto &s : ts.steps)
                     tv.steps.push_back({s.id, s.label, s.group, s.recorded, s.samples, s.quality});
                 tv.correction_ready = ts.correction_ready;

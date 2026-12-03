@@ -182,7 +182,8 @@ EyeLink recommended_eye_link();
 // by `mix`. It runs on the raw values before the per-signal mapping; signals that are not outputs pass unchanged.
 struct FaceCorrection {
     bool enabled = false;
-    std::string session;                    // The recording it was trained from.
+    std::string session;                    // The recording set it was trained from.
+    std::string model;                      // Its id in the trainer's model library ("" for older corrections).
     std::vector<std::string> inputs, outputs;
     std::vector<float> weights;             // outputs.size() rows of inputs.size() + 1 values (the last is the bias).
     float mix = 1;

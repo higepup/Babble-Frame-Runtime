@@ -39,7 +39,10 @@
 //   GET  /api/train                personal face training status (steps, recording phase, training progress, routine)
 //   POST /api/train                {"action": "record_all" | "record:<id>,<id>" | "forget:<id>" | "stop" | "train_correction" |
 //                                  "train_and_use_correction" | "use_correction" | "remove_correction" | "train_model" |
-//                                  "cancel_model" | "use_model" | "use_builtin_model" | "new_session" | ...}
+//                                  "cancel_model" | "use_model[:<model id>]" | "use_builtin_model" |
+//                                  "open_set:<name>" | "new_set:<name>" | "copy_set:<name>" | "rename_set:<name>" |
+//                                  "delete_set:<name>" | "rename_model:<id>:<name>" | "delete_model:<id>"}
+//                                 (an empty set name picks a dated one)
 //
 // Errors are JSON {"error": "..."}: 404 for an unknown endpoint, 503 when the runtime did not give the dependency
 // (the UI then hides the feature), 400 for a bad body, 401 for a missing or wrong token. Static files need no token.

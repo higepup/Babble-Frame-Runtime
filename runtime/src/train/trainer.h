@@ -8,7 +8,7 @@
 //      the face pipeline's custom-model mode.
 //
 // Every routine step is recorded on its own and kept in its own file, so one step (for example the tongue steps) can
-// be recorded again on its own; training always uses the latest take of every recorded step.
+// be recorded again on its own; training always uses the latest take of every recorded step of a recording set.
 //
 // ---- Routine ----------------------------------------------------------------------------------------------------
 // A routine is a list of steps. Each step has targets: the blendshape values of the expression at full strength
@@ -21,21 +21,40 @@
 // label(t) * targets[shape] is the expected value of each shape.
 //
 // ---- Files ------------------------------------------------------------------------------------------------------
-// A session is a folder <data dir>/training/<session>/ with
+// Everything lives in <data dir>/training/. Recordings and trained models are kept apart, so a set can be trained
+// again at any time (with another trainer, or after more takes) and no training run overwrites an earlier model.
+//
+// Recording sets: sets/<set>/ (the set name is the folder name). The set "default" always exists; recordings go
+// there until the user makes or opens another set. A set holds
 //   session.json        {"name", "created", "routine": Routine JSON, "shapes": [the 45 label names],
 //                        "image": {"width": 128, "height": 128}}
 //   step_<id>.bin       the samples of the latest take of that step (written to .tmp and renamed when complete)
 //   step_<id>.json      {"id", "samples", "recorded_at" (unix s), "duration_s", "base": bool (base outputs present),
+//                        "base_model": the face model that gave the base outputs (see TrainerDeps::base_model),
 //                        "quality": 0..1}
-//   correction.json     the trained correction (remap::FaceCorrection JSON)
-//   model/              CNN output: personal.onnx + personal.json (custom model description), train.log
 // step_<id>.bin: a 16-byte header "BBLTRN01" + uint32 width + uint32 height, then samples of
 //   uint64 t_ns, float32 label[45], float32 base[45] (NaN where the base model gave no value), uint8 image[w * h]
 // little-endian. The image is the face camera frame resized (bilinear) to width x height grayscale, before any ROI
 // (the face pipeline's ROI/rotate/flip are not applied; the USB source already rotates and flips each camera).
 //
+// Model library: models/<id>/, one folder per training run, never changed by later runs:
+//   model.json          {"id", "name" (editable), "kind": "correction" | "personal", "set": the set it was trained
+//                        from, "created" (unix s), "steps": [step ids used], "frames", and for a correction
+//                        "base_model": "builtin", "error_before", "error_after"; for a personal
+//                        model "val_loss"}
+//   correction.json     a correction (remap::FaceCorrection JSON), or
+//   personal.onnx, personal.json, train.log   a personal model (the PyTorch trainer's output)
+// A correction maps the built-in face model's outputs to the labels: it is trained only from the takes recorded
+// while the built-in model ran, and it is used only with that model (the owner switches to the built-in model when
+// a correction is turned on, and turns the correction off when a personal model is). A personal model learns from
+// the images and labels alone, so any set trains one.
+//
+// state.json            {"set": the set that was open last}
+// Older runtimes kept one folder per session directly in training/ (with correction.json and model/ inside); they
+// are moved to sets/ and their trained results into the library on start.
+//
 // ---- The PyTorch trainer (tools/train/train_face.py, packaged as resources/runtime/train/train_face.py) ----------
-//   <python> train_face.py --session <session dir> --out <session dir>/model [--epochs N] [--threads N]
+//   <python> train_face.py --session <set dir> --out <data dir>/training/models/<id> [--epochs N] [--threads N]
 // Reads session.json and every step_*.bin, trains a small CNN on the images -> the labels of the shapes that the
 // routine covers, and writes <out>/personal.onnx (input [1,1,H,W] float32 = pixel/255, output [1,K]) and
 // <out>/personal.json (a model description: "input": {"size": [W, H], "scale": 1/255}, "outputs": [K shape names],
@@ -54,6 +73,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -99,10 +119,31 @@ struct StepStatus {
     uint32_t samples = 0;
     float quality = 0;         // 0..1: how well the current model already follows this step (low = needs training).
     double recorded_at = 0;    // Unix seconds, 0 if not recorded.
+    std::string base_model{};  // The face model that ran while it was recorded ("" if not known).
+};
+struct SetInfo {
+    std::string name;
+    bool is_default = false;
+    size_t steps = 0;          // Recorded steps.
+    uint64_t samples = 0;
+    double created = 0, modified = 0;   // Unix seconds; modified = the newest take.
+};
+struct ModelInfo {
+    std::string id, name;
+    std::string kind;          // "correction" or "personal"
+    std::string set;           // The recording set it was trained from.
+    double created = 0;
+    std::vector<std::string> steps;
+    uint64_t frames = 0;
+    std::string base_model{};  // Correction: "builtin" (the face model it corrects).
+    float error_before = 0, error_after = 0;   // Correction: mean absolute error on its recording.
+    float val_loss = 0;        // Personal model.
+    bool active = false;       // In use now.
 };
 struct Status {
     bool available = false;    // False if there is no face source / pipeline.
-    std::string session;       // The current session name.
+    std::string set;           // The open recording set.
+    std::string base_model;    // The face model that runs now.
     // The recording: idle, or one step (prep / relax / ramp / hold / release) of a queue of steps.
     enum class Phase { Idle, Prep, Relax, Ramp, Hold, Release };
     Phase phase = Phase::Idle;
@@ -112,16 +153,20 @@ struct Status {
     size_t queue_pos = 0, queue_len = 0;   // Position in the queue of steps being recorded.
     bool frames_ok = true;     // False if no face camera frames arrived in the last second while recording.
     std::vector<StepStatus> steps;
-    // Training.
-    bool correction_ready = false;   // A correction was trained for this session.
-    bool correction_active = false;  // It is applied (remap profile).
-    float correction_error = 0;      // The mean absolute error on the recorded data after the correction.
+    std::vector<SetInfo> sets;
+    std::vector<ModelInfo> models;      // Newest first.
+    // Training, for the open set: its newest correction and personal model.
+    bool correction_ready = false;   // A correction was trained from this set.
+    bool correction_active = false;  // A correction is applied (remap profile), from any set.
+    float correction_error = 0;      // The mean absolute error of this set's newest correction.
+    std::string active_correction;   // The library id of the applied correction, "" if none or not from the library.
+    std::string active_personal;     // The library id of the personal model that runs, "" if none.
     bool cnn_available = false;      // Python with torch was found.
     std::string cnn_unavailable;     // Why not.
     bool cnn_running = false;
     float cnn_progress = 0;          // 0..1
     std::string cnn_text;            // "epoch 3/20, loss 0.012"
-    std::string cnn_model;           // The trained model file, if any.
+    std::string cnn_model;           // The newest personal model of this set (library id), if any.
     std::string message;             // The last result or error, for a status line.
 };
 const char *to_string(Status::Phase p);
@@ -130,11 +175,14 @@ nlohmann::json to_json(const Status &s);
 struct TrainerDeps {
     const ExpressionState *raw = nullptr;   // The raw values (the base model's outputs before remapping).
     std::string face_source = "face";       // The frame source of the face pipeline.
-    std::filesystem::path data_dir;          // <data dir>; sessions go to <data_dir>/training.
+    std::filesystem::path data_dir;          // <data dir>; sets and models go to <data_dir>/training.
     std::filesystem::path script;            // train_face.py
     std::string python;                      // The Python with torch; "" = not configured.
     std::filesystem::path models_dir;        // Where a trained CNN is copied for the custom-model mode.
     bool speak = true;                       // Play audio cues for the phases on the headset (pw-play).
+    // The face model that runs now, as "builtin:<file>" or "custom:<file>"; unset or "" = not known (then every take
+    // counts as recorded with it). Called on the main loop.
+    std::function<std::string()> base_model;
 };
 
 // The recorder and the trainers. Frames come in on the pipeline threads (offer_frames); the main loop calls tick()
@@ -150,10 +198,21 @@ public:
     void offer_frames(const std::string &source, const StereoFrame &frames) override;
 
     const Routine &routine() const { return routine_; }
-    // Opens (or creates) a session; "" = the latest session, or a new one if there is none.
-    bool open_session(const std::string &name, std::string *error = nullptr);
-    bool new_session(std::string *error = nullptr);
-    std::vector<std::string> sessions() const;
+
+    // Recording sets. Names: 1..48 characters of letters, digits, space, '-', '_' and '.', not starting with '.'.
+    static constexpr const char *kDefaultSet = "default";
+    static bool valid_set_name(const std::string &name);
+    std::vector<std::string> sets() const;
+    // Opens a set; "" = the set that was open last, else "default" (made if missing).
+    bool open_set(const std::string &name, std::string *error = nullptr);
+    // A new, empty set, which it opens. An empty name picks "set <date time>".
+    bool create_set(const std::string &name, std::string *error = nullptr);
+    // Copies the open set (its takes) to a new set; the open set stays open. An empty name picks "<set> <date time>".
+    bool copy_set(const std::string &new_name, std::string *error = nullptr);
+    bool rename_set(const std::string &new_name, std::string *error = nullptr);   // The open set; not "default".
+    // Deletes a set and its takes (not "default"); its trained models stay in the library. If it was open, "default"
+    // opens.
+    bool delete_set(const std::string &name, std::string *error = nullptr);
 
     // Recording. Each recorded step replaces its earlier take only when it completes; stop() keeps the old take.
     bool record(const std::vector<std::string> &step_ids, std::string *error = nullptr);   // In this order.
@@ -162,18 +221,34 @@ public:
     void stop_recording();
     bool forget(const std::string &step_id);   // Deletes the take of one step.
 
-    // Training. The correction trains synchronously (fast) and returns it as remap::FaceCorrection JSON;
-    // the CNN runs as a background process.
-    std::optional<nlohmann::json> train_correction(std::string *error = nullptr);
+    // Training from the open set; each run adds a model to the library. The correction trains synchronously (fast)
+    // for the face model that runs now, and returns the new model's id and its remap::FaceCorrection JSON (with
+    // "model" set to that id); the personal model trains in a background process.
+    struct Trained {
+        std::string id;
+        nlohmann::json correction;
+    };
+    std::optional<Trained> train_correction(std::string *error = nullptr);
     bool train_cnn(int epochs = 0, std::string *error = nullptr);
     void cancel_cnn();
-    // The trained CNN copied into models_dir as personal-<session>.onnx (+ .json); returns its file name.
-    std::optional<std::string> install_cnn(std::string *error = nullptr);
+
+    // The model library.
+    std::vector<ModelInfo> models() const;   // Newest first.
+    std::optional<ModelInfo> model(const std::string &id) const;
+    // A library correction as remap::FaceCorrection JSON (enabled, "model" = id).
+    std::optional<nlohmann::json> load_correction(const std::string &id, std::string *error = nullptr) const;
+    // A library personal model copied into models_dir as personal-<id>.onnx (+ .json); returns that file name.
+    std::optional<std::string> install_personal(const std::string &id, std::string *error = nullptr);
+    bool rename_model(const std::string &id, const std::string &name, std::string *error = nullptr);
+    bool delete_model(const std::string &id, std::string *error = nullptr);   // Not while it trains.
+    // The open set's newest correction / its newest personal model; "" if none.
+    std::string latest_model(const std::string &kind) const;
 
     void tick(uint64_t now_ns);
     Status status() const;
-    // Called by the owner when the correction is applied or removed (for Status::correction_active).
-    void set_correction_active(bool on);
+    // Called by the owner with what is in use now (for Status): whether a correction is applied and its library id
+    // ("" if it is not from the library). The running personal model comes from TrainerDeps::base_model.
+    void set_correction_active(bool on, const std::string &model_id = "");
 
 private:
     struct Impl;

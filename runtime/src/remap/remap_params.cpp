@@ -722,8 +722,9 @@ json eye_link_schema() {
 }
 
 json to_json(const FaceCorrection &c) {
-    return {{"enabled", c.enabled}, {"session", c.session}, {"inputs", c.inputs},   {"outputs", c.outputs},
-            {"weights", c.weights}, {"mix", c.mix},         {"out_min", c.out_min}, {"out_max", c.out_max}};
+    return {{"enabled", c.enabled}, {"session", c.session}, {"model", c.model},     {"inputs", c.inputs},
+            {"outputs", c.outputs}, {"weights", c.weights}, {"mix", c.mix},         {"out_min", c.out_min},
+            {"out_max", c.out_max}};
 }
 
 std::optional<FaceCorrection> face_correction_from_json(const json &j, std::string *error) {
@@ -735,6 +736,7 @@ std::optional<FaceCorrection> face_correction_from_json(const json &j, std::stri
     try {
         c.enabled = j.value("enabled", false);
         c.session = j.value("session", "");
+        c.model = j.value("model", "");
         c.inputs = j.value("inputs", std::vector<std::string>{});
         c.outputs = j.value("outputs", std::vector<std::string>{});
         c.weights = j.value("weights", std::vector<float>{});

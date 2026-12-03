@@ -271,6 +271,10 @@ td.skip { color: var(--warn); }
 .train-group h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; }
 .train-step { display: grid; grid-template-columns: 18px 1fr auto auto auto; gap: 6px; align-items: center; padding: 2px 0; }
 .train-step .ok { color: var(--good); }
+.train-models td { vertical-align: middle; }
+.train-models td:last-child { white-space: nowrap; text-align: right; }
+.train-models tr.active td:first-child { font-weight: 600; }
+#ts-pick { min-width: 220px; }
 .train-step .q { font-variant-numeric: tabular-nums; font-size: 12px; padding: 1px 6px; border-radius: 8px; }
 .q.good { background: color-mix(in srgb, var(--good) 25%, transparent); }
 .q.ok { background: color-mix(in srgb, var(--warn) 25%, transparent); }
