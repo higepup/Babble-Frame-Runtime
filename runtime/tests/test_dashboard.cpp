@@ -803,7 +803,7 @@ TEST_CASE("the Train page lists the steps by group on pages, with actions for st
     view.set_page(DashboardView::Page::Train);
     view.render(c, s, rates(), std::nullopt);
     auto found = train_actions(view);
-    for (const char *want : {"record_all", "record_missing", "new_session", "train_correction", "use_correction",
+    for (const char *want : {"record_all", "record_missing", "copy_set:", "train_correction", "use_correction",
                              "train_model", "use_model", "record:neutral", "forget:neutral", "record:jaw_open",
                              "record:jaw_open,jaw_left,jaw_right,jaw_forward"}) {
         CAPTURE(want);

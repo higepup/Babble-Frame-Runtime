@@ -197,12 +197,24 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
       </div>
     </div>
   </div>
+  <div class="panel" id="train-sets">
+    <h2>Recording set</h2>
+    <p class="muted" style="margin:0 0 8px">Your recordings are kept in sets. New takes go to the open set (<b>default</b> until you open another one). Save a copy to keep a recording as it is, then train any model from any set again later.</p>
+    <div class="row">
+      <select id="ts-pick" title="Open a recording set"></select>
+      <button id="ts-new" title="Start a new, empty set and record into it">New set</button>
+      <button id="ts-copy" title="Save the open set's takes under a new name; the open set stays open">Save copy as…</button>
+      <button id="ts-rename">Rename</button>
+      <button id="ts-delete" class="danger" title="Delete this set's takes; models trained from it stay in the library">Delete</button>
+      <span class="spacer"></span>
+      <span class="muted">face model now: <span id="ts-base" class="mono"></span></span>
+    </div>
+  </div>
   <div class="panel" id="train-main">
     <h2>Personal face training <span class="spacer"></span>
-      <span class="muted mono" id="tr-session"></span>
-      <button id="tr-new" title="Start a new, empty recording">New session</button>
+      <span class="muted">set <b id="tr-session"></b></span>
     </h2>
-    <p class="muted" style="margin:0 0 8px">Follow the prompts (shown in the Babble tab in VR; the headset beeps at each phase: two low beeps = get ready, high beep = now, middle beep = relax). Every step is stored on its own: redo a single step or a whole group if it went wrong, then train again. Training uses the latest take of each step.</p>
+    <p class="muted" style="margin:0 0 8px">Follow the prompts (shown in the Babble tab in VR; the headset beeps at each phase: two low beeps = get ready, high beep = now, middle beep = relax). Every step is stored on its own: redo a single step or a whole group if it went wrong, then train again. Training uses the latest take of each step of the open set.</p>
     <div class="row" style="margin-bottom:8px">
       <button id="tr-all" class="primary">Record all</button>
       <button id="tr-missing">Record missing</button>
@@ -215,26 +227,36 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
   <div class="grid2">
     <div class="panel">
       <h2>1. Correction <span class="badge" id="tc-badge"></span></h2>
-      <p class="muted" style="margin:0 0 8px">Fast (seconds): learns how your face differs from what the current model sees, and corrects its outputs. Keeps the current model.</p>
+      <p class="muted" style="margin:0 0 8px">Fast (seconds): learns how your face differs from what the built-in face model sees, and corrects its outputs. Works with the built-in model only (using one switches back to it). Each run is saved as a new correction in the library.</p>
       <div class="row">
         <button id="tc-train" class="primary">Train and use</button>
-        <button id="tc-use">Use</button>
-        <button id="tc-remove">Remove</button>
+        <button id="tc-train-only" title="Train and save to the library without switching to it">Train only</button>
+        <button id="tc-remove">Turn correction off</button>
       </div>
       <p class="mono muted" id="tc-text" style="margin:8px 0 0"></p>
     </div>
     <div class="panel">
       <h2>2. Personal model <span class="badge" id="tm-badge"></span></h2>
-      <p class="muted" style="margin:0 0 8px">Slow (minutes, best while you're not in VR): trains a whole face model on your recording with PyTorch on the headset, then runs it as a custom model.</p>
+      <p class="muted" style="margin:0 0 8px">Slow (minutes, best while you're not in VR): trains a whole face model on the open set with PyTorch on the headset. Each run is saved as a new model in the library; use it from there.</p>
       <div class="row">
         <button id="tm-train" class="primary">Train model</button>
         <button id="tm-cancel">Cancel</button>
-        <button id="tm-use">Use model</button>
         <button id="tm-builtin">Back to built-in</button>
       </div>
       <div class="train-bar small" style="margin-top:8px"><i id="tm-bar"></i></div>
       <p class="mono muted" id="tm-text" style="margin:6px 0 0"></p>
     </div>
+  </div>
+  <div class="panel">
+    <h2>Model library <span class="spacer"></span>
+      <label class="check"><input type="checkbox" id="tl-thisset"> only from the open set</label>
+    </h2>
+    <p class="muted" style="margin:0 0 8px">Every trained correction and personal model is kept here. Use one to switch to it; trained models are never overwritten.</p>
+    <div class="tablewrap"><table class="train-models">
+      <thead><tr><th>Name</th><th>Kind</th><th>From set</th><th>Trained</th><th>Result</th><th></th></tr></thead>
+      <tbody id="tl-rows"></tbody>
+    </table></div>
+    <div class="empty" id="tl-empty" hidden>Nothing trained yet.</div>
   </div>
   <p class="muted mono" id="tr-message"></p>
 </section>
