@@ -14,7 +14,7 @@ Documentation is on the **[wiki](https://github.com/higepup/Babble-Frame-Runtime
 On the Steam Frame, switch to Desktop Mode, open Konsole and paste:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/higepup/Babble-Frame-Runtime/feature/tuning-suite/tools/get.sh | BABBLE_REPO=higepup/Babble-Frame-Runtime bash
+curl -fsSL https://raw.githubusercontent.com/higepup/Babble-Frame-Runtime/main/tools/get.sh | BABBLE_REPO=higepup/Babble-Frame-Runtime bash
 ```
 
 It installs the newest release in your home folder, replacing any other Babble install, and restarts SteamVR.
