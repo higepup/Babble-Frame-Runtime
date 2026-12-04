@@ -182,6 +182,21 @@ struct TrainView {
     bool operator==(const TrainView &) const = default;
 };
 
+// The eye calibration for the Eye Tracking page: a copy of the fields of train::EyeCalStatus that the page shows.
+struct EyeCalView {
+    bool available = false;          // False hides the row.
+    bool running = false;
+    std::string instruction;
+    size_t step = 0, steps = 0;      // step counts from 0.
+    bool has_profile = false;        // A calibration exists that "Use" turns on.
+    bool active = false;             // A calibration is in use.
+    std::string name;                // The one in use, or the newest.
+    float error_before = -1, error_after = -1;   // Its gaze check in degrees (-1 = not measured).
+    std::string message;
+    bool failed = false;             // The last run was stopped or failed: message says why.
+    bool operator==(const EyeCalView &) const = default;
+};
+
 struct Status {
     bool steamvr = false;
     Worn worn = Worn::Unknown;
@@ -206,6 +221,7 @@ struct Status {
     std::vector<OutputModule> outputs{};
     std::string pc_address{}, output_error{};
     TrainView train{};   // The Train page (personal face model training).
+    EyeCalView eyecal{}; // The eye calibration row of the Eye Tracking page.
     // The tuning web UI address for a browser on the headset, or "" while the web UI is off. It shows the Open button
     // on the row of the kWebEnabledId setting.
     std::string web_url{};
@@ -310,6 +326,7 @@ private:
     void render_home(Canvas &c, const Status &s);
     void render_settings(Canvas &c, const std::vector<Choice> &choices, const Status &s);
     void render_eye_page(Canvas &c, const std::vector<Choice> &choices, const Status &s);
+    void render_eyecal_row(Canvas &c, float y, float row_h, const EyeCalView &e);
     // Draws a page that has only the choices of one ChoicePage.
     void render_choice_page(Canvas &c, const char *title, const std::vector<Choice> &choices, ChoicePage page,
                             const Status &s);

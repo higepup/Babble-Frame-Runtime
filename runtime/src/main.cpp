@@ -29,6 +29,7 @@
 #include "platform/steamvr_settings.h"
 #include "osc_router/osc_router.h"
 #include "remap/remap.h"
+#include "train/eye_calib.h"
 #include "train/trainer.h"
 #include "web/web_ui.h"
 #include "sink/babble_osc_sink.h"
@@ -39,6 +40,7 @@
 #include "sink/steam_link.h"
 #include "state/expression_state.h"
 #include "ui/dashboard.h"
+#include "ui/gaze_target.h"
 
 #include <cerrno>
 #include <csignal>
@@ -852,6 +854,31 @@ int main(int argc, char **argv) {
         LOG.info("dashboard: debug overlay %s", on ? "on" : "off");
     };
     set_dashboard(dcfg.value("enabled", true));
+
+    // Eye calibration with gaze dots in VR (see train/eye_calib.h). The dot is a head-locked overlay.
+    std::unique_ptr<ui::GazeTargetOverlay> gaze_dot;
+    std::unique_ptr<train::EyeCalibrator> eyecal;
+    {
+        train::EyeCalDeps ed;
+        ed.raw = &raw_state;
+        ed.data_dir = paths::data_dir();
+        std::optional<double> ipd_cfg;
+        const json &pipes = section(cfg, "pipelines");
+        for (const auto &[key, p] : pipes.items())
+            if (p.is_object() && p.value("type", "") == "steamvr_gaze") {
+                ed.max_deg = p.value("max_deg", 45.0);
+                ed.tangent = p.value("scaling", "angle") == "tangent";
+                if (p.contains("ipd") && p["ipd"].is_number())
+                    ipd_cfg = p["ipd"].get<double>();
+            }
+        ed.ipd = [&steamvr, ipd_cfg] { return ipd_cfg ? *ipd_cfg : steamvr.ipd(); };
+        ed.distance_m = cfg.value("eye_calibration", json::object()).value("distance_m", 2.0);
+        ed.speak = cfg.value("training", json::object()).value("speak", true);
+        gaze_dot = std::make_unique<ui::GazeTargetOverlay>(steamvr, paths::resource_dir() / "fonts", ed.distance_m);
+        ed.show = [g = gaze_dot.get()](const train::GazeTarget &t) { g->show(t); };
+        ed.dashboard_open = [d = dashboard.get()] { return d->started() && d->open(); };
+        eyecal = std::make_unique<train::EyeCalibrator>(std::move(ed));
+    }
     // The debug overlay can start this tracking visualizer.
     AppLauncher visualizer(cfg.value("visualizer", json::object()),
                            (paths::state_dir() / "visualizer.log").string());
@@ -1001,8 +1028,73 @@ int main(int argc, char **argv) {
     };
     auto web_shared = std::make_shared<WebShared>();
 
+    // Turns an eye calibration on or off. It replaces the input ranges of the raw eye signals (which the older guided
+    // calibration of the Remap page set), so those go back to their defaults.
+    auto set_eye_calibration = [&](std::optional<remap::EyeCalibration> c) {
+        remap::Profile p = remap_stage.profile();
+        if (c) {
+            p.eye_calibration = std::move(*c);
+            for (auto &m : p.params) {
+                const std::string &t = m.target;
+                const size_t eye = t.rfind("LeftEye", 0) == 0 ? 7 : t.rfind("RightEye", 0) == 0 ? 8 : 0;
+                const std::string part = eye ? t.substr(eye) : std::string();
+                if (part != "Lid" && part != "Widen" && part != "Squint" && part != "X" && part != "Y")
+                    continue;
+                const remap::ParamMap d = remap::default_for(t);
+                m.in_min = d.in_min;
+                m.in_max = d.in_max;
+                m.use_center = d.use_center;
+                m.in_center = d.in_center;
+                m.auto_calibrate = false;
+            }
+        } else {
+            p.eye_calibration.enabled = false;
+        }
+        remap_stage.set_profile(std::move(p));   // web_tick saves the profile a moment later.
+    };
+    // Eye calibration actions: eye_calibrate, eye_stop, eye_use:<id>, eye_off, eye_rename:<id>:<name>,
+    // eye_delete:<id>. Returns "" or an error.
+    auto eye_action = [&](const std::string &action) -> std::string {
+        const size_t colon = action.find(':');
+        const std::string verb = action.substr(0, colon);
+        const std::string arg = colon == std::string::npos ? std::string() : action.substr(colon + 1);
+        std::string err;
+        bool ok = true;
+        if (verb == "eye_calibrate") {
+            ok = eyecal->start(&err);
+        } else if (verb == "eye_stop") {
+            eyecal->stop();
+        } else if (verb == "eye_use") {   // A library calibration, or the newest.
+            const auto list = eyecal->profiles();
+            const std::string id = !arg.empty() ? arg : list.empty() ? std::string() : list.front().id;
+            auto c = id.empty() ? std::nullopt : eyecal->load(id, &err);
+            if (id.empty())
+                err = "calibrate the eyes first";
+            ok = c.has_value();
+            if (c)
+                set_eye_calibration(std::move(c));
+        } else if (verb == "eye_off") {
+            set_eye_calibration(std::nullopt);
+        } else if (verb == "eye_rename") {   // eye_rename:<id>:<name>
+            const size_t c2 = arg.find(':');
+            ok = c2 != std::string::npos && eyecal->rename(arg.substr(0, c2), arg.substr(c2 + 1), &err);
+        } else if (verb == "eye_delete") {
+            if (remap_stage.profile().eye_calibration.enabled && remap_stage.profile().eye_calibration.id == arg)
+                set_eye_calibration(std::nullopt);
+            ok = eyecal->remove(arg, &err);
+        } else {
+            ok = false;
+            err = "unknown eye calibration action " + action;
+        }
+        if (!ok)
+            LOG.warn("eye calibration: %s: %s", action.c_str(), err.c_str());
+        return ok ? std::string() : (err.empty() ? "failed" : err);
+    };
+
     // Training actions from the Train page (dashboard) and the web UI, run on the main loop. Returns "" or an error.
     auto train_action = [&](const std::string &action, Origin origin) -> std::string {
+        if (action.rfind("eye_", 0) == 0)
+            return eye_action(action);
         if (!trainer)
             return "training is not available (no face pipeline)";
         std::string err;
@@ -1213,21 +1305,23 @@ int main(int argc, char **argv) {
         };
         d.recent_logs = [](size_t n) { return log::recent(n); };
         d.models_dir = paths::config_dir() / "models";   // Where the face pipeline looks for custom models.
-        if (trainer) {
+        if (trainer)
             d.train_status = [web_shared, tr = trainer.get()] {
                 json j = train::to_json(tr->status());
                 std::lock_guard lock(web_shared->mutex);
                 j["routine"] = web_shared->routine;
                 return j;
             };
-            d.train_action = [web_shared](const std::string &action) {
-                std::lock_guard lock(web_shared->mutex);
-                if (web_shared->train_actions.size() > 32)
-                    return std::string("too many queued actions");
-                web_shared->train_actions.push_back(action);
-                return std::string();
-            };
-        }
+        // Training and eye calibration actions run on the main loop.
+        d.train_action = [web_shared](const std::string &action) {
+            std::lock_guard lock(web_shared->mutex);
+            if (web_shared->train_actions.size() > 32)
+                return std::string("too many queued actions");
+            web_shared->train_actions.push_back(action);
+            return std::string();
+        };
+        if (eyecal)
+            d.eyecal_status = [ec = eyecal.get()] { return train::to_json(ec->status()); };
         d.runtime_status = [web_shared] {
             std::lock_guard lock(web_shared->mutex);
             return web_shared->status;
@@ -1275,6 +1369,14 @@ int main(int argc, char **argv) {
             }
             const auto &c = remap_stage.profile().correction;
             trainer->set_correction_active(c.enabled, c.model);
+        }
+        if (eyecal) {
+            // A finished calibration is used at once if the check shows it helps.
+            if (const auto f = eyecal->take_finished(); f && f->helps)
+                if (auto c = eyecal->load(f->id))
+                    set_eye_calibration(std::move(c));
+            const auto &ec = remap_stage.profile().eye_calibration;
+            eyecal->set_active(ec.enabled ? ec.id : std::string());
         }
         if (web_ui) {
             refresh_web_settings();
@@ -1865,9 +1967,34 @@ int main(int argc, char **argv) {
             // The Outputs page has a row for each output module, and the front page shows the first one that is on.
             st.pc_address = cfg.value("pc_address", "");
             st.output_error = output_error;
-            if (trainer) {
-                for (const auto &a : dashboard->take_train_requests())
+            {
+                const auto actions = dashboard->take_train_requests();
+                for (const auto &a : actions)
                     train_action(a, Origin::Dashboard);
+            }
+            if (eyecal) {
+                const train::EyeCalStatus es = eyecal->status();
+                ui::EyeCalView &ev = st.eyecal;
+                ev.available = es.available;
+                ev.running = es.running;
+                ev.instruction = es.instruction;
+                ev.step = es.step;
+                ev.steps = es.steps;
+                ev.has_profile = !es.profiles.empty();
+                const auto shown = std::find_if(es.profiles.begin(), es.profiles.end(),
+                                                [](const train::EyeProfileInfo &p) { return p.active; });
+                const train::EyeProfileInfo *p =
+                    shown != es.profiles.end() ? &*shown : es.profiles.empty() ? nullptr : &es.profiles.front();
+                ev.active = shown != es.profiles.end();
+                if (p) {
+                    ev.name = p->name;
+                    ev.error_before = std::round(p->error_before * 10) / 10;
+                    ev.error_after = std::round(p->error_after * 10) / 10;
+                }
+                ev.message = es.message;
+                ev.failed = es.failed;
+            }
+            if (trainer) {
                 const train::Status ts = trainer->status();
                 ui::TrainView &tv = st.train;
                 tv.available = ts.available;

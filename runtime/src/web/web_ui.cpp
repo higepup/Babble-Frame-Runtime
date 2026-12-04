@@ -523,6 +523,21 @@ bool WebUi::Impl::handle_api(Conn &c, const Request &r) {
             return reply_json(c, r, 400, error_json(err));
         return reply_json(c, r, 200, {{"ok", true}});
     }
+    if (p == "/api/eyecal") {
+        if (!deps.eyecal_status || !deps.train_action)
+            return unavailable(c, r, "eye calibration");
+        if (get)
+            return reply_json(c, r, 200, deps.eyecal_status());
+        if (r.method != "POST")
+            return method_not_allowed();
+        if (!body.is_object() || !body.contains("action") || !body["action"].is_string() ||
+            body["action"].get<std::string>().rfind("eye_", 0) != 0)
+            return reply_json(c, r, 400, error_json("expected {\"action\": \"eye_...\"}"));
+        const std::string err = deps.train_action(body["action"].get<std::string>());
+        if (!err.empty())
+            return reply_json(c, r, 400, error_json(err));
+        return reply_json(c, r, 200, {{"ok", true}});
+    }
     if (p == "/api/models") {
         if (!get)
             return method_not_allowed();

@@ -611,15 +611,68 @@ void DashboardView::render_eye_page(Canvas &c, const std::vector<Choice> &choice
     const std::string modifiers = page_summary(choices, ChoicePage::EyeModifiers);
     const size_t rows = size_t(std::count_if(choices.begin(), choices.end(),
                                              [](const Choice &ch) { return ch.page == ChoicePage::Eye; })) +
-                        !sources.empty() + !modifiers.empty();
+                        !sources.empty() + !modifiers.empty() + s.eyecal.available;
     const RowLayout l = row_layout(c, rows, 130);
     float y = render_choice_rows(c, l.top, l.row_h, choices, ChoicePage::Eye, s);
     if (!sources.empty()) {
         render_link_row(c, y, l.row_h, Icon::Eye, "Data Sources", sources, Hit::OpenEyeSources);
         y += l.row_h;
     }
-    if (!modifiers.empty())
+    if (!modifiers.empty()) {
         render_link_row(c, y, l.row_h, Icon::Eye, "Modifiers", modifiers, Hit::OpenEyeModifiers);
+        y += l.row_h;
+    }
+    if (s.eyecal.available)
+        render_eyecal_row(c, y, l.row_h, s.eyecal);
+}
+
+// The eye calibration: Calibrate (or Stop while it runs) and a switch that uses the newest calibration.
+void DashboardView::render_eyecal_row(Canvas &c, float y, float row_h, const EyeCalView &e) {
+    const float W = float(c.width()), d = (124 - row_h) / 2;
+    const float tx = render_block(c, y, Icon::Eye, row_h);
+    const float by = y + 26 - d + (64 - std::min(64.0f, row_h - 28)) / 2;
+    float right = W - kMargin - 16;
+    if (e.running) {
+        const Rect r = render_button(c, right, by, "Stop", false, true);
+        c.fill_rect(r, hovered(r) ? Color::hex(0xf36e6a) : kRed, 4);
+        medium_.draw(c, r.x + 24, r.y + (r.h + medium_.cap_height(24)) / 2, "Stop", 24, kText);
+        train_hit(r, "eye_stop");
+        right = r.x - 24;
+    } else {
+        const Rect r = render_button(c, right, by, e.has_profile ? "Calibrate Again" : "Calibrate", !e.has_profile, true);
+        train_hit(r, "eye_calibrate");
+        right = r.x - 24;
+        if (e.has_profile) {
+            const Rect sw{right - 92, y + row_h / 2 - 32, 92, 52};
+            const Rect hit{sw.x - 70, sw.y - 6, right - (sw.x - 70), sw.h + 12};
+            render_switch(c, sw, e.active, hovered(hit), kGreen);
+            regular_.draw(c, sw.x - 56, sw.y + 26 + regular_.cap_height(21) / 2, "Use", 21, kText);
+            train_hit(hit, e.active ? "eye_off" : "eye_use");
+            right = hit.x - 12;
+        }
+    }
+    std::string hint;
+    char buf[160];
+    if (e.running) {
+        snprintf(buf, sizeof(buf), "Step %zu of %zu  ·  ", std::min(e.step + 1, std::max<size_t>(e.steps, 1)),
+                 std::max<size_t>(e.steps, 1));
+        hint = buf + (e.instruction.empty() ? std::string("Follow the dot") : e.instruction);
+    } else if (e.failed && !e.message.empty()) {
+        hint = e.message;
+    } else if (e.has_profile) {
+        hint = (e.active ? "In use: " : "Off  ·  newest: ") + e.name;
+        if (e.error_before >= 0 && e.error_after >= 0) {
+            snprintf(buf, sizeof(buf), "  ·  gaze error %.1f° to %.1f°", double(e.error_before),
+                     double(e.error_after));
+            hint += buf;
+        }
+    } else if (!e.message.empty()) {
+        hint = e.message;
+    } else {
+        hint = "Follow a dot for a minute to fit the tracking to your eyes.";
+    }
+    medium_.draw(c, tx, y + 48 - d, "Eye Calibration", 26, kText);
+    regular_.draw(c, tx, y + 83 - d, fit(regular_, hint, 21, right - tx), 21, kMuted);
 }
 
 void DashboardView::render_choice_page(Canvas &c, const char *title, const std::vector<Choice> &choices,

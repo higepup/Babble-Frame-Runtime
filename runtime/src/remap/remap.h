@@ -27,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -193,6 +194,35 @@ struct FaceCorrection {
 nlohmann::json to_json(const FaceCorrection &c);
 std::optional<FaceCorrection> face_correction_from_json(const nlohmann::json &j, std::string *error = nullptr);
 
+// A personal eye calibration, measured with gaze dots in VR (train::EyeCalibrator). For each eye (0 = left, 1 = right):
+//   X' = gx[0] * X + gx[1] * Y + gx[2],  Y' = gy[0] * X + gy[1] * Y + gy[2]   (the raw gaze in its -1..1 units)
+//   Lid' = (Lid - closed) / (1 - closed)   the eye pipeline keeps the relaxed-open lid at 1 by itself, so only the
+//                                          closed level is measured, as a fraction of it, and it does not go stale
+//   Widen' = Widen / wide,  Squint' = (Squint - squint_min) / (squint_max - squint_min)
+// each clamped to its range (gaze -1..1, the rest 0..1). A part that was not measured passes unchanged. It runs on the
+// raw values before the per-signal mapping, after the face correction.
+struct EyeCalibration {
+    bool enabled = false;
+    std::string id;                         // Its id in the eye calibration library ("" if not from the library).
+    struct Eye {
+        bool gaze = false;
+        std::array<float, 3> gx{1, 0, 0}, gy{0, 1, 0};
+        bool lid = false;
+        float closed = 0;
+        bool widen = false;
+        float wide = 1;
+        bool squint = false;
+        float squint_min = 0, squint_max = 1;
+        bool operator==(const Eye &) const = default;
+    };
+    std::array<Eye, 2> eyes{};
+    bool operator==(const EyeCalibration &) const = default;
+};
+nlohmann::json to_json(const EyeCalibration &c);
+std::optional<EyeCalibration> eye_calibration_from_json(const nlohmann::json &j, std::string *error = nullptr);
+// Applies one eye's calibration to raw values (any pointer may be null for a missing signal).
+void apply_eye_calibration(const EyeCalibration::Eye &e, float *x, float *y, float *lid, float *widen, float *squint);
+
 struct Profile {
     std::string name = "default";
     bool bypass = false;                    // True passes every value through unchanged.
@@ -200,6 +230,7 @@ struct Profile {
     std::vector<std::string> hidden;        // Output signals that are dropped (not sent to any sink).
     EyeLink eye_link;
     FaceCorrection correction;
+    EyeCalibration eye_calibration;
     bool operator==(const Profile &) const = default;
 };
 nlohmann::json to_json(const Profile &p);

@@ -101,20 +101,29 @@ try { const t = localStorage.getItem('babble.theme'); if (t) document.documentEl
         <div id="eyelink-form"></div>
       </div>
       <div>
-        <h3>Guided eye calibration</h3>
-        <p class="muted" style="margin:0 0 6px">Measures each eye on its own: neutral, closed, wide, squint and the four gaze directions. Steps are spoken aloud, so you can follow them in the headset. It records the raw values; nothing changes until you apply.</p>
+        <h3>Eye calibration <span class="badge" id="ec-badge"></span></h3>
+        <p class="muted" style="margin:0 0 6px">Shows a dot in the headset at known directions and fits each eye's gaze to it, checks the accuracy on other dots, then measures closed, wide and squint (beeps start and end each). About a minute: keep your head still and follow the dot. A calibration that makes the gaze more accurate is used at once; every run is kept below.</p>
         <div class="row">
-          <button id="ecal-start" class="primary">Start</button>
-          <button id="ecal-stop" disabled>Stop</button>
-          <label class="check"><input type="checkbox" id="ecal-voice" checked> spoken steps</label>
-          <span id="ecal-state" class="muted"></span>
+          <button id="ec-start" class="primary">Calibrate</button>
+          <button id="ec-stop" disabled>Stop</button>
+          <button id="ec-off" title="Use the tracking without the eye calibration">Turn off</button>
+          <span id="ec-state" class="muted"></span>
         </div>
-        <ol id="ecal-steps" class="ecal-steps"></ol>
-        <div id="ecal-result" class="tablewrap hidden" style="max-height:320px"></div>
-        <div class="row" style="margin-top:6px">
-          <button id="ecal-apply" class="primary" disabled>Apply to profile</button>
-          <label class="check"><input type="checkbox" id="ecal-link" checked> also use the recommended eye link</label>
+        <div id="ec-run" class="ec-run hidden">
+          <svg id="ec-view" viewBox="-30 -22 60 44" aria-label="Where the dot is now">
+            <rect x="-30" y="-22" width="60" height="44" rx="2" class="ec-frame"></rect>
+            <line x1="-30" y1="0" x2="30" y2="0" class="ec-axis"></line>
+            <line x1="0" y1="-22" x2="0" y2="22" class="ec-axis"></line>
+            <circle id="ec-dot" r="2" cx="0" cy="0"></circle>
+          </svg>
+          <div><div id="ec-instr"></div><div id="ec-step" class="muted mono"></div></div>
         </div>
+        <p id="ec-msg" class="muted" style="margin:6px 0"></p>
+        <div class="tablewrap"><table class="ec-list">
+          <thead><tr><th>Name</th><th>Made</th><th title="Mean angle between the gaze and the check dots: without → with the calibration">Gaze error</th><th>Calibrates</th><th></th></tr></thead>
+          <tbody id="ec-rows"></tbody>
+        </table></div>
+        <div class="empty" id="ec-empty" hidden>No eye calibrations yet.</div>
       </div>
     </div>
   </div>

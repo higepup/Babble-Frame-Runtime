@@ -759,12 +759,82 @@ std::optional<FaceCorrection> face_correction_from_json(const json &j, std::stri
     return c;
 }
 
+json to_json(const EyeCalibration &c) {
+    json eyes = json::array();
+    for (const auto &e : c.eyes)
+        eyes.push_back({{"gaze", e.gaze},     {"gx", e.gx},         {"gy", e.gy},
+                        {"lid", e.lid},       {"closed", e.closed}, {"widen", e.widen},
+                        {"wide", e.wide},     {"squint", e.squint}, {"squint_min", e.squint_min},
+                        {"squint_max", e.squint_max}});
+    return {{"enabled", c.enabled}, {"id", c.id}, {"eyes", eyes}};
+}
+
+std::optional<EyeCalibration> eye_calibration_from_json(const json &j, std::string *error) {
+    if (!j.is_object()) {
+        fail(error, "eye_calibration: expected an object");
+        return std::nullopt;
+    }
+    EyeCalibration c;
+    try {
+        c.enabled = j.value("enabled", false);
+        c.id = j.value("id", "");
+        const json eyes = j.value("eyes", json::array());
+        if (!eyes.is_array() || (!eyes.empty() && eyes.size() != 2)) {
+            fail(error, "eye_calibration: eyes must hold the left and the right eye");
+            return std::nullopt;
+        }
+        for (size_t i = 0; i < eyes.size(); i++) {
+            const json &v = eyes[i];
+            auto &e = c.eyes[i];
+            e.gaze = v.value("gaze", false);
+            e.gx = v.value("gx", e.gx);
+            e.gy = v.value("gy", e.gy);
+            e.lid = v.value("lid", false);
+            e.closed = v.value("closed", 0.0f);
+            e.widen = v.value("widen", false);
+            e.wide = v.value("wide", 1.0f);
+            e.squint = v.value("squint", false);
+            e.squint_min = v.value("squint_min", 0.0f);
+            e.squint_max = v.value("squint_max", 1.0f);
+        }
+    } catch (const json::exception &e) {
+        fail(error, std::string("eye_calibration: ") + e.what());
+        return std::nullopt;
+    }
+    for (const auto &e : c.eyes) {
+        const float all[] = {e.gx[0], e.gx[1], e.gx[2], e.gy[0], e.gy[1], e.gy[2], e.closed, e.wide, e.squint_min,
+                             e.squint_max};
+        if (!std::all_of(std::begin(all), std::end(all), [](float v) { return std::isfinite(v); }) ||
+            (e.lid && (e.closed < 0 || e.closed >= 0.95f)) || (e.widen && e.wide <= 0.01f) ||
+            (e.squint && e.squint_max - e.squint_min <= 0.01f)) {
+            fail(error, "eye_calibration: numbers must be finite, closed in 0..0.95, wide and the squint range > 0.01");
+            return std::nullopt;
+        }
+    }
+    return c;
+}
+
+void apply_eye_calibration(const EyeCalibration::Eye &e, float *x, float *y, float *lid, float *widen, float *squint) {
+    if (e.gaze && x && y) {
+        const float gx = e.gx[0] * *x + e.gx[1] * *y + e.gx[2], gy = e.gy[0] * *x + e.gy[1] * *y + e.gy[2];
+        *x = std::clamp(gx, -1.0f, 1.0f);
+        *y = std::clamp(gy, -1.0f, 1.0f);
+    }
+    if (e.lid && lid)
+        *lid = std::clamp((*lid - e.closed) / (1 - e.closed), 0.0f, 1.0f);
+    if (e.widen && widen)
+        *widen = std::clamp(*widen / e.wide, 0.0f, 1.0f);
+    if (e.squint && squint)
+        *squint = std::clamp((*squint - e.squint_min) / (e.squint_max - e.squint_min), 0.0f, 1.0f);
+}
+
 json to_json(const Profile &p) {
     json params = json::array();
     for (const auto &m : p.params)
         params.push_back(to_json(m));
     return {{"name", p.name},     {"bypass", p.bypass},           {"params", params},
-            {"hidden", p.hidden}, {"eye_link", to_json(p.eye_link)}, {"correction", to_json(p.correction)}};
+            {"hidden", p.hidden}, {"eye_link", to_json(p.eye_link)}, {"correction", to_json(p.correction)},
+            {"eye_calibration", to_json(p.eye_calibration)}};
 }
 
 std::optional<Profile> profile_from_json(const json &j, std::string *error) {
@@ -835,6 +905,12 @@ std::optional<Profile> profile_from_json(const json &j, std::string *error) {
         if (!c)
             return std::nullopt;
         p.correction = std::move(*c);
+    }
+    if (const json *v = r.find("eye_calibration")) {
+        auto c = eye_calibration_from_json(*v, error);
+        if (!c)
+            return std::nullopt;
+        p.eye_calibration = std::move(*c);
     }
     return p;
 }

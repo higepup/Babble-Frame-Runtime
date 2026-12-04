@@ -67,10 +67,11 @@
         B.$('calib-cancel').onclick = () => calibEnd('cancel');
         B.$('eyelink-reco').onclick = () => linkReco && setLink(linkReco, 'Using the recommended eye link');
         B.$('eyelink-off').onclick = () => linkDefault && setLink(linkDefault, 'Eyes are independent');
-        B.$('ecal-start').onclick = ecalRun;
-        B.$('ecal-stop').onclick = () => { if (ecal) ecal.cancel = true; };
-        B.$('ecal-apply').onclick = ecalApply;
-        renderSteps(-1);
+        B.$('ec-start').onclick = () => ecAct('eye_calibrate', 'Eye calibration started: follow the dot in the headset');
+        B.$('ec-stop').onclick = () => ecAct('eye_stop', 'Eye calibration stopped');
+        B.$('ec-off').onclick = () => ecAct('eye_off', 'Eye calibration off');
+        // Fast while it runs (the dot), slow otherwise.
+        B.poll('remap', () => (ec && ec.running) || Date.now() % 2000 < 260 ? ecLoad() : null, 200);
     };
 
     P.show = async () => {
@@ -85,6 +86,7 @@
         await loadProfile();
         loadProfiles();
         calibStatus();
+        ecLoad();
     };
 
     P.select = (name) => {
@@ -398,181 +400,82 @@
         } catch (e) { B.fail(e); }
     }
 
-    // The guided eye calibration ----------------------------------------------------------------------------------
-    // Each step records the raw eye signals (before mapping) with the calibration API and keeps percentiles; the
-    // results become per-eye input ranges: closed..neutral for the lid, neutral..wide / ..squint, and a two-sided
-    // gaze range with the neutral direction as its center, so both eyes look straight ahead at 0.
-    const EYES = ['Left', 'Right'];
-    const ECAL = [
-        { id: 'neutral', label: 'Look straight ahead, eyes relaxed', say: 'Look straight ahead and relax your eyes.', s: 4 },
-        { id: 'closed', label: 'Close both eyes gently', say: 'Close your eyes gently.', s: 3 },
-        { id: 'wide', label: 'Open both eyes wide', say: 'Open your eyes as wide as you can.', s: 3 },
-        { id: 'squint', label: 'Squint', say: 'Squint.', s: 3 },
-        { id: 'left', label: 'Keep your head still, look far left', say: 'Keep your head still and look far left.', s: 2.5 },
-        { id: 'right', label: 'Look far right', say: 'Look far right.', s: 2.5 },
-        { id: 'up', label: 'Look far up', say: 'Look far up.', s: 2.5 },
-        { id: 'down', label: 'Look far down', say: 'Look far down.', s: 2.5 },
-    ];
-    const ECAL_PREP_S = 2.5, ECAL_SETTLE_S = 0.5, ECAL_MIN_SAMPLES = 20;
-    let ecal = null, ecalProposals = [];
-
-    const eyeTargets = () => ['Lid', 'Widen', 'Squint', 'X', 'Y']
-        .flatMap((k) => EYES.map((e) => e + 'Eye' + k)).filter((n) => B.S.idx.has(n));
-
-    function speak(text) {
-        if (!B.$('ecal-voice').checked || !window.speechSynthesis) return;
-        try { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(text)); } catch (e) { /* No speech. */ }
-    }
-    let audio = null;
-    function beep(hz, ms) {
+    // Eye calibration (gaze dots in VR, see train/eye_calib.h) -------------------------------------------------------
+    let ec = null, ecKey = '';
+    const ecAct = async (action, msg) => {
         try {
-            audio = audio || new (window.AudioContext || window.webkitAudioContext)();
-            const o = audio.createOscillator(), g = audio.createGain();
-            o.frequency.value = hz;
-            g.gain.value = 0.08;
-            o.connect(g).connect(audio.destination);
-            o.start();
-            o.stop(audio.currentTime + ms / 1000);
-        } catch (e) { /* No audio. */ }
-    }
-
-    function renderSteps(cur, state, remaining) {
-        const ol = B.$('ecal-steps');
-        ol.textContent = '';
-        ECAL.forEach((st, i) => {
-            const res = ecal && ecal.status[st.id];
-            const cls = i === cur ? 'now' : res === 'ok' ? 'done' : res === 'failed' ? 'failed' : '';
-            const t = i === cur ? (state === 'prep' ? `get ready ${remaining.toFixed(1)} s` : `recording ${remaining.toFixed(1)} s`)
-                : res === 'failed' ? 'too few samples' : res === 'ok' ? '✓' : `${st.s} s`;
-            ol.append(B.el('li', { class: cls }, st.label, B.el('span', { class: 't muted' }, t)));
-        });
-    }
-
-    async function countdown(run, i, state, seconds) {
-        const end = performance.now() + seconds * 1000;
-        while (!run.cancel) {
-            const left = (end - performance.now()) / 1000;
-            if (left <= 0) break;
-            renderSteps(i, state, left);
-            await new Promise((r) => setTimeout(r, 100));
-        }
-    }
-
-    async function ecalRun() {
-        const targets = eyeTargets();
-        if (!targets.length) { B.toast('No eye signals yet: is eye tracking on?', true); return; }
-        try {
-            const st = await B.get('api/remap/calibrate');
-            if (st.calibrating) { B.toast('A calibration is already running (see the Calibration row); cancel it first', true); return; }
-        } catch (e) { B.fail(e); return; }
-        const run = ecal = { cancel: false, results: {}, status: {} };
-        B.$('ecal-start').disabled = true;
-        B.$('ecal-stop').disabled = false;
-        B.$('ecal-apply').disabled = true;
-        B.$('ecal-result').classList.add('hidden');
-        B.$('ecal-state').textContent = 'Running: follow the spoken steps.';
-        try {
-            for (let i = 0; i < ECAL.length && !run.cancel; i++) {
-                const step = ECAL[i];
-                speak(step.say);
-                await countdown(run, i, 'prep', ECAL_PREP_S + ECAL_SETTLE_S);
-                if (run.cancel) break;
-                await B.api('POST', 'api/remap/calibrate', { action: 'begin', targets });
-                beep(880, 120);
-                await countdown(run, i, 'rec', step.s);
-                const r = await B.api('POST', 'api/remap/calibrate', { action: 'cancel' });
-                beep(660, 80);
-                const byTarget = {};
-                for (const c of r.results || []) byTarget[c.target] = c;
-                run.results[step.id] = byTarget;
-                const enough = Object.values(byTarget).some((c) => c.samples >= ECAL_MIN_SAMPLES);
-                run.status[step.id] = enough ? 'ok' : 'failed';
-            }
-        } catch (e) {
-            B.fail(e);
-            run.cancel = true;
-        } finally {
-            await B.api('POST', 'api/remap/calibrate', { action: 'cancel' }).catch(() => {});
-            B.$('ecal-start').disabled = false;
-            B.$('ecal-stop').disabled = true;
-            renderSteps(-1);
-        }
-        if (run.cancel) {
-            B.$('ecal-state').textContent = 'Stopped.';
-            speak('Calibration stopped.');
-            return;
-        }
-        speak('Done. Check the results and apply them.');
-        ecalProposals = ecalCompute(run.results);
-        ecalShow(ecalProposals);
-        const n = ecalProposals.filter((p) => p.ok).length;
-        B.$('ecal-state').textContent = `${n} of ${ecalProposals.length} signals can be calibrated.`;
-        B.$('ecal-apply').disabled = !n;
-    }
-
-    // Turns the recorded steps into proposed input ranges for each eye signal.
-    function ecalCompute(res) {
-        const get = (step, name, pct) => {
-            const c = res[step] && res[step][name];
-            return c && c.samples >= ECAL_MIN_SAMPLES ? c[pct] : undefined;
-        };
-        const ok = (...xs) => xs.every((x) => typeof x === 'number' && isFinite(x));
-        const out = [];
-        for (const e of EYES) {
-            const n = (k) => e + 'Eye' + k;
-            if (B.S.idx.has(n('Lid'))) {
-                const neutral = get('neutral', n('Lid'), 'p50'), closed = get('closed', n('Lid'), 'p20');
-                const good = ok(neutral, closed) && neutral - closed >= 0.2;
-                out.push({ target: n('Lid'), ok: good, measured: ok(neutral, closed) ? `closed ${B.fmt(closed)}, neutral ${B.fmt(neutral)}` : 'no data',
-                    changes: good ? { in_min: closed, in_max: neutral, use_center: false, auto_calibrate: false } : null,
-                    why: good ? 'closed → 0, neutral → 1' : 'closed and neutral are too close (< 0.2)' });
-            }
-            for (const [k, step] of [['Widen', 'wide'], ['Squint', 'squint']]) {
-                if (!B.S.idx.has(n(k))) continue;
-                const base = get('neutral', n(k), 'p50'), top = get(step, n(k), 'p80');
-                const good = ok(base, top) && top - base >= 0.05;
-                out.push({ target: n(k), ok: good, measured: ok(base, top) ? `neutral ${B.fmt(base)}, ${step} ${B.fmt(top)}` : 'no data',
-                    changes: good ? { in_min: base, in_max: top, use_center: false, auto_calibrate: false } : null,
-                    why: good ? `neutral → 0, ${step} → 1` : `${step} barely differs from neutral (< 0.05)` });
-            }
-            for (const [k, lo, hi] of [['X', 'left', 'right'], ['Y', 'down', 'up']]) {
-                if (!B.S.idx.has(n(k))) continue;
-                const c = get('neutral', n(k), 'p50'), a = get(lo, n(k), 'p50'), b = get(hi, n(k), 'p50');
-                const good = ok(c, a, b) && (c - a) * (b - c) > 0 && Math.abs(b - a) >= 0.1;
-                out.push({ target: n(k), ok: good, measured: ok(c, a, b) ? `${lo} ${B.fmt(a)}, center ${B.fmt(c)}, ${hi} ${B.fmt(b)}` : 'no data',
-                    changes: good ? { in_min: a, in_max: b, use_center: true, in_center: c, auto_calibrate: false } : null,
-                    why: good ? `${lo} → -1, straight ahead → 0, ${hi} → 1` : `straight ahead is not between ${lo} and ${hi}` });
-            }
-        }
-        return out;
-    }
-
-    function ecalShow(list) {
-        const box = B.$('ecal-result');
-        box.textContent = '';
-        const tb = B.el('tbody');
-        for (const p of list)
-            tb.append(B.el('tr', {}, B.el('td', { class: 'mono' }, p.target), B.el('td', { class: 'mono' }, p.measured),
-                B.el('td', { class: p.ok ? '' : 'skip' }, p.ok ? p.why : 'skipped: ' + p.why)));
-        box.append(B.el('table', {}, B.el('thead', {}, B.el('tr', {}, ['Signal', 'Measured (raw)', 'New mapping'].map((h) => B.el('th', {}, h)))), tb));
-        box.classList.remove('hidden');
-    }
-
-    async function ecalApply() {
-        const list = ecalProposals.filter((p) => p.ok);
-        try {
-            for (const p of list) {
-                const base = paramOf(p.target) || await getDefault(p.target);
-                const param = Object.assign(JSON.parse(JSON.stringify(base)), p.changes, { target: p.target });
-                const r = await B.api('PUT', 'api/remap/param', param);
-                upsert(r.param || param);
-            }
-            if (B.$('ecal-link').checked && linkReco) await setLink(linkReco);
-            await loadProfile();
-            markDirty();
-            B.toast(`Applied the eye calibration to ${list.length} signals`);
-            B.$('ecal-apply').disabled = true;
+            await B.api('POST', 'api/eyecal', { action });
+            if (msg) B.toast(msg);
         } catch (e) { B.fail(e); }
+        // Using or removing a calibration changes the profile on the main loop a moment later.
+        if (/^eye_(use|off|delete)/.test(action)) setTimeout(() => loadProfile().catch(() => {}), 500);
+        ecLoad();
+    };
+    async function ecLoad() {
+        const was = ec && ec.running;
+        try { ec = await B.get('api/eyecal'); } catch (e) { ec = null; }
+        // A finished run that helps is used at once, which changes the profile.
+        if (was && ec && !ec.running) setTimeout(() => loadProfile().catch(() => {}), 500);
+        ecRender();
+    }
+    const deg = (v) => v >= 0 ? v.toFixed(1) + '°' : '–';
+    const when = (t) => t ? new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+
+    function ecRender() {
+        const box = B.$('ec-start').closest('div').parentElement;
+        if (!ec) { box.classList.add('hidden'); return; }
+        box.classList.remove('hidden');
+        const run = ec.running, active = ec.profiles.find((p) => p.active);
+        B.$('ec-start').disabled = run || !ec.available;
+        B.$('ec-start').textContent = ec.profiles.length ? 'Calibrate again' : 'Calibrate';
+        B.$('ec-stop').disabled = !run;
+        B.$('ec-off').disabled = run || !active;
+        const badge = B.$('ec-badge');
+        badge.textContent = run ? 'running' : active ? 'on' : ec.profiles.length ? 'off' : '';
+        badge.className = 'badge ' + (run ? 'warn' : active ? 'ok' : '');
+        B.$('ec-state').textContent = !ec.available ? 'No gaze signals: is eye tracking on?' : '';
+        B.$('ec-run').classList.toggle('hidden', !run);
+        if (run) {
+            const t = ec.target, dot = B.$('ec-dot');
+            dot.setAttribute('cx', t.show ? t.yaw_deg : 0);
+            dot.setAttribute('cy', t.show ? -t.pitch_deg : 0);
+            dot.setAttribute('r', 1 + 1.5 * (t.show ? t.size : 0));
+            dot.classList.toggle('rec', !!t.recording);
+            B.$('ec-instr').textContent = ec.phase === 'waiting' ? 'Close the SteamVR dashboard to start' : ec.instruction;
+            B.$('ec-step').textContent = `step ${Math.min(ec.step + 1, ec.steps)} of ${ec.steps} · ${ec.left_s.toFixed(1)} s`;
+        }
+        B.$('ec-msg').textContent = ec.message || (active ? `In use: ${active.name}` : '');
+        B.$('ec-msg').className = ec.failed ? 'ec-bad' : 'muted';
+
+        const key = JSON.stringify([ec.profiles, run]);
+        if (key === ecKey) return;   // Rebuilding the table on every poll would eat clicks.
+        ecKey = key;
+        const rows = B.$('ec-rows');
+        rows.textContent = '';
+        B.$('ec-empty').hidden = ec.profiles.length > 0;
+        for (const p of ec.profiles) {
+            const what = [p.gaze ? 'gaze' : '', p.lids ? 'lids' : ''].filter(Boolean).join(', ');
+            const err = p.error_before >= 0 ? `${deg(p.error_before)} → ${deg(p.error_after)}` : '–';
+            rows.append(B.el('tr', { class: p.active ? 'active' : '' },
+                B.el('td', { title: p.id }, p.name, ' ', p.active ? B.el('span', { class: 'badge ok' }, 'in use') : ''),
+                B.el('td', {}, when(p.created)),
+                B.el('td', { class: 'mono', title: p.error_after > p.error_before ? 'The calibration made the gaze worse' : '' }, err),
+                B.el('td', {}, what),
+                B.el('td', {},
+                    B.el('button', { class: 'small primary', disabled: run || p.active,
+                        onclick: () => {
+                            if (!confirm(`Use "${p.name}"? It replaces the input ranges of the eye signals (Lid, Widen, Squint, X, Y) in this profile.`)) return;
+                            ecAct('eye_use:' + p.id, `Using ${p.name}`);
+                        } }, 'Use'),
+                    B.el('button', { class: 'small', onclick: () => {
+                        const name = prompt('Name:', p.name);
+                        if (name !== null && name.trim() && name.trim() !== p.name) ecAct(`eye_rename:${p.id}:${name.trim()}`);
+                    } }, 'Rename'),
+                    B.el('button', { class: 'small danger', disabled: run, title: 'Delete this calibration',
+                        onclick: () => {
+                            if (confirm(`Delete "${p.name}"? This cannot be undone.${p.active ? ' The eye calibration is turned off.' : ''}`)) ecAct('eye_delete:' + p.id);
+                        } }, '×'))));
+        }
     }
 
     // Drawing.

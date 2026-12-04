@@ -10,6 +10,7 @@
 #include "osc_router/osc_router.h"
 #include "model/face_shapes.h"
 #include "remap/remap.h"
+#include "train/eye_calib.h"
 #include "train/trainer.h"
 #include "state/expression_state.h"
 #include "web/web_ui.h"
@@ -396,8 +397,61 @@ int main(int argc, char **argv) {
         j["routine"] = train::to_json(trainer.routine());
         return j;
     };
-    deps.train_action = [&trainer, &stage](const std::string &a) -> std::string {
+    // The eye calibration: while it runs, the simulated eyes look at its dot through a tracker that is a few degrees off.
+    struct DotView {
+        std::mutex mu;
+        train::GazeTarget t;
+    } dot_view;
+    train::EyeCalDeps edeps;
+    edeps.raw = &raw;
+    edeps.data_dir = tdeps.data_dir;
+    edeps.speak = false;
+    edeps.show = [&dot_view](const train::GazeTarget &t) {
+        std::lock_guard lock(dot_view.mu);
+        dot_view.t = t;
+    };
+    train::EyeCalibrator eyecal(edeps);
+    const auto set_eye = [&stage, &eyecal](std::optional<remap::EyeCalibration> c) {
+        remap::Profile p = stage.profile();
+        if (c)
+            p.eye_calibration = *c;
+        else
+            p.eye_calibration.enabled = false;
+        stage.set_profile(p);
+        eyecal.set_active(c ? c->id : std::string());
+    };
+    deps.eyecal_status = [&eyecal] { return train::to_json(eyecal.status()); };
+    deps.train_action = [&trainer, &stage, &eyecal, &set_eye](const std::string &a) -> std::string {
         std::string err;
+        if (a.rfind("eye_", 0) == 0) {
+            const size_t colon = a.find(':');
+            const std::string verb = a.substr(0, colon), arg = colon == std::string::npos ? "" : a.substr(colon + 1);
+            bool ok = true;
+            if (verb == "eye_calibrate") {
+                ok = eyecal.start(&err);
+            } else if (verb == "eye_stop") {
+                eyecal.stop();
+            } else if (verb == "eye_use") {
+                const auto list = eyecal.profiles();
+                const std::string id = !arg.empty() ? arg : list.empty() ? "" : list.front().id;
+                auto c = eyecal.load(id, &err);
+                ok = c.has_value();
+                if (c)
+                    set_eye(c);
+            } else if (verb == "eye_off") {
+                set_eye(std::nullopt);
+            } else if (verb == "eye_rename") {
+                const size_t c2 = arg.find(':');
+                ok = c2 != std::string::npos && eyecal.rename(arg.substr(0, c2), arg.substr(c2 + 1), &err);
+            } else if (verb == "eye_delete") {
+                if (stage.profile().eye_calibration.enabled && stage.profile().eye_calibration.id == arg)
+                    set_eye(std::nullopt);
+                ok = eyecal.remove(arg, &err);
+            } else {
+                return "unknown eye calibration action " + a;
+            }
+            return ok ? std::string() : err;
+        }
         const auto split = [](std::string s) {
             std::vector<std::string> out;
             for (size_t p; (p = s.find(',')) != std::string::npos; s.erase(0, p + 1))
@@ -520,6 +574,30 @@ int main(int argc, char **argv) {
                         values[shape] = 0.5f * ts.label * v;
                 }
         }
+        // During the eye calibration the eyes follow its dot: raw = (true - offset) / gain, a different error per eye.
+        train::GazeTarget dot;
+        {
+            std::lock_guard lock(dot_view.mu);
+            dot = dot_view.t;
+        }
+        if (dot.show) {
+            static const double err[2][4] = {{1.2, 0.05, 0.85, -0.04}, {1.12, -0.04, 0.9, 0.03}};
+            for (int e = 0; e < 2; e++) {
+                const std::string side = e == 0 ? "Left" : "Right";
+                const double d = 2.0, ex = e == 0 ? -0.0315 : 0.0315;
+                const double tx = d * std::tan(dot.yaw_deg * M_PI / 180), ty = d * std::tan(dot.pitch_deg * M_PI / 180);
+                const double gx = std::atan2(tx - ex, d) * 180 / M_PI / 45, gy = std::atan2(ty, d) * 180 / M_PI / 45;
+                values[side + "EyeX"] = float((gx - err[e][1]) / err[e][0]) + values[side + "EyeX"] * 0.01f;
+                values[side + "EyeY"] = float((gy - err[e][3]) / err[e][2]) + values[side + "EyeY"] * 0.01f;
+                const bool rec = dot.recording;
+                if (rec && dot.phase == "closed")
+                    values[side + "EyeLid"] = 0.1f;
+                values[side + "EyeWiden"] = rec && dot.phase == "wide" ? 0.6f : 0.02f;
+                values[side + "EyeSquint"] = rec && dot.phase == "squint" ? 0.65f : 0.08f;
+            }
+        }
+        if (const auto f = eyecal.take_finished(); f && f->helps)
+            set_eye(eyecal.load(f->id));
         batch.clear();
         for (const auto &[name, id] : ids)
             batch.push_back({id, Signal{values[name], 1.f, t}});

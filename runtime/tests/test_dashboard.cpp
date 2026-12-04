@@ -915,3 +915,33 @@ TEST_CASE("a choice sends whole numbers as integers, so integer-only settings ac
     text.value = 1;
     CHECK(choice_setting(text) == "combined");
 }
+
+TEST_CASE("the Eye Tracking page has the eye calibration row: Calibrate, Use, and Stop while it runs") {
+    DashboardView view;
+    REQUIRE(view.load_fonts(kFonts));
+    Canvas c(DashboardView::kWidth, DashboardView::kHeight);
+    Status s{true, Worn::Yes, on(Health::Working, 120), on(Health::Working, 90)};
+    const auto actions = [&] {
+        view.set_page(DashboardView::Page::Eye);
+        view.render(c, s, rates(), std::nullopt);
+        std::set<std::string> found;
+        for (float y = 4; y < DashboardView::kHeight; y += 6)
+            for (float x = 4; x < DashboardView::kWidth; x += 6) {
+                if (auto r = view.click({x, y}); r.train)
+                    found.insert(*r.train);
+                view.set_page(DashboardView::Page::Eye);
+            }
+        return found;
+    };
+    CHECK(actions().empty());   // No gaze signals: no row.
+    s.eyecal.available = true;
+    CHECK(actions() == std::set<std::string>{"eye_calibrate"});
+    s.eyecal.has_profile = true;
+    s.eyecal.name = "Eyes 2026-12-04 10:00";
+    CHECK(actions() == std::set<std::string>{"eye_calibrate", "eye_use"});
+    s.eyecal.active = true;
+    CHECK(actions() == std::set<std::string>{"eye_calibrate", "eye_off"});
+    s.eyecal.running = true;
+    s.eyecal.steps = 18;
+    CHECK(actions() == std::set<std::string>{"eye_stop"});
+}

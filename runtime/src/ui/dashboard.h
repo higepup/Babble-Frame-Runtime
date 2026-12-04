@@ -44,6 +44,8 @@ public:
     void start(SteamVrClient &vr, ThreadSpec thread, Options options, std::vector<Choice> choices);
     void stop();
     bool started() const { return thread_.joinable(); }
+    // True while the Babble tab shows in the SteamVR dashboard (thread safe).
+    bool open() const { return open_.load(); }
     // Frees the GPU objects, which OpenVR requires after SteamVR has shut down.
     void release_gpu();
 
@@ -112,6 +114,7 @@ private:
     std::atomic<int> capture_request_{0};
     std::atomic<bool> capture_check_request_{false};
     std::atomic<bool> update_request_{false};
+    std::atomic<bool> open_{false};
     bool drawn_restart_armed_ = false;
 
     // Only the dashboard thread uses these members.
