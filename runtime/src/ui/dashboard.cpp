@@ -194,6 +194,7 @@ bool Dashboard::create_overlays() {
         main_ = main;
         thumb_ = thumb;
         visible_ = ov->IsOverlayVisible(main);
+        open_ = visible_;
         ok = true;
     });
     if (!ok) {
@@ -229,6 +230,7 @@ void Dashboard::destroy_overlays() {
     vr_->with_vr([&] { vr::VROverlay()->DestroyOverlay(main_); });   // This also removes the thumbnail.
     main_ = thumb_ = 0;
     visible_ = false;
+    open_ = visible_;
 }
 
 std::array<EyeReading, 2> Dashboard::read_eyes() const {
@@ -304,6 +306,7 @@ void Dashboard::run() {
         if (!vr_->connected()) {
             main_ = thumb_ = 0;   // The handles are not valid after the connection stops.
             visible_ = false;
+            open_ = visible_;
             connection_ = 0;
             sleep_ns(200000000);
             continue;
@@ -349,10 +352,12 @@ void Dashboard::run() {
                     break;
                 case vr::VREvent_OverlayShown:
                     visible_ = true;
+                    open_ = visible_;
                     redraw = true;
                     break;
                 case vr::VREvent_OverlayHidden:
                     visible_ = false;
+                    open_ = visible_;
                     pointer_.reset();
                     view_.set_page(DashboardView::Page::Home);   // The tab opens again on the front page.
                     break;

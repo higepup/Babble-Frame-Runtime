@@ -250,12 +250,16 @@ pre.box { background: var(--input); border: 1px solid var(--line); border-radius
 }
 
 /* Guided eye calibration */
-.ecal-steps { margin: 8px 0; padding-left: 22px; }
-.ecal-steps li { padding: 2px 0; color: var(--muted); }
-.ecal-steps li.now { color: var(--text); font-weight: 600; }
-.ecal-steps li.done { color: var(--good); }
-.ecal-steps li.failed { color: var(--bad); }
-.ecal-steps li .t { font-variant-numeric: tabular-nums; margin-left: 6px; }
+.ec-run { display: flex; gap: 12px; align-items: center; margin: 8px 0; }
+.ec-run svg { width: 180px; height: 132px; flex: none; }
+.ec-run .ec-frame { fill: var(--bg); stroke: var(--line); stroke-width: 0.3; }
+.ec-run .ec-axis { stroke: var(--line); stroke-width: 0.2; }
+.ec-run #ec-dot { fill: var(--text); transition: cx 0.15s, cy 0.15s; }
+.ec-run #ec-dot.rec { fill: var(--good); }
+#ec-instr { font-weight: 600; }
+.ec-bad { color: var(--bad); }
+.ec-list td, .ec-list th { white-space: nowrap; }
+.ec-list tr.active td { background: var(--hl, rgba(80, 160, 255, 0.08)); }
 td.skip { color: var(--warn); }
 
 /* Personal face training */

@@ -43,6 +43,9 @@
 //                                  "open_set:<name>" | "new_set:<name>" | "copy_set:<name>" | "rename_set:<name>" |
 //                                  "delete_set:<name>" | "rename_model:<id>:<name>" | "delete_model:<id>"}
 //                                 (an empty set name picks a dated one)
+//   GET  /api/eyecal               eye calibration status (the run, the dot, the last check, the calibration library)
+//   POST /api/eyecal               {"action": "eye_calibrate" | "eye_stop" | "eye_use[:<id>]" | "eye_off" |
+//                                  "eye_rename:<id>:<name>" | "eye_delete:<id>"}
 //
 // Errors are JSON {"error": "..."}: 404 for an unknown endpoint, 503 when the runtime did not give the dependency
 // (the UI then hides the feature), 400 for a bad body, 401 for a missing or wrong token. Static files need no token.
@@ -133,6 +136,8 @@ struct WebDeps {
     // Train page, which the runtime queues for its main loop. Unset = no training.
     std::function<nlohmann::json()> train_status;
     std::function<std::string(const std::string &action)> train_action;
+    // The eye calibration (train::EyeCalibrator) status JSON; its actions ("eye_...") go through train_action.
+    std::function<nlohmann::json()> eyecal_status;
 };
 
 struct WebOptions {

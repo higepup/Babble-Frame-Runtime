@@ -52,6 +52,9 @@ struct Engine::Plan {
     // The face correction: raw indices of its inputs (-1 = missing, read as 0) and outputs (-1 = skipped).
     bool correction = false;
     std::vector<int> corr_in, corr_out;
+    // The eye calibration: raw indices per eye of X, Y, Lid, Widen, Squint (-1 = missing).
+    bool eye_cal = false;
+    int eye_raw[2][5];
     std::vector<Signal> scratch;   // The raw values with the corrected outputs.
 };
 
@@ -201,6 +204,15 @@ bool Engine::compile(const std::vector<std::string> &raw_names) {
         // Only worth running if at least one output and one input exist.
         plan->correction = std::any_of(plan->corr_out.begin(), plan->corr_out.end(), [](int i) { return i >= 0; }) &&
                            std::any_of(plan->corr_in.begin(), plan->corr_in.end(), [](int i) { return i >= 0; });
+    }
+    const EyeCalibration &ec = profile_.eye_calibration;
+    if (!profile_.bypass && ec.enabled) {
+        static const char *const kParts[5] = {"X", "Y", "Lid", "Widen", "Squint"};
+        for (int e = 0; e < 2; e++)
+            for (int k = 0; k < 5; k++) {
+                plan->eye_raw[e][k] = find(std::string(e ? "Right" : "Left") + "Eye" + kParts[k]);
+                plan->eye_cal = plan->eye_cal || plan->eye_raw[e][k] >= 0;
+            }
     }
     plan_ = std::move(plan);
     dirty_ = false;
@@ -368,10 +380,11 @@ void Engine::run(const Signal *raw, size_t n, uint64_t now_ns, Signal *mapped, S
     if (!plan_)
         return;
     Plan &plan = *plan_;
+    if (plan.correction || plan.eye_cal)
+        plan.scratch.assign(raw, raw + n);
     if (plan.correction) {
         // The corrected outputs replace their raw values for everything below (maps, combines, calibration).
         const FaceCorrection &fc = profile_.correction;
-        plan.scratch.assign(raw, raw + n);
         const size_t stride = fc.inputs.size() + 1;
         const float lo = std::min(fc.out_min, fc.out_max), hi = std::max(fc.out_min, fc.out_max);
         for (size_t o = 0; o < plan.corr_out.size(); o++) {
@@ -389,8 +402,19 @@ void Engine::run(const Signal *raw, size_t n, uint64_t now_ns, Signal *mapped, S
             Signal &s = plan.scratch[size_t(oi)];
             s.value += (v - s.value) * fc.mix;
         }
-        raw = plan.scratch.data();
     }
+    if (plan.eye_cal) {
+        for (int e = 0; e < 2; e++) {
+            float *v[5];
+            for (int k = 0; k < 5; k++) {
+                const int i = plan.eye_raw[e][k];
+                v[k] = i >= 0 && size_t(i) < n ? &plan.scratch[size_t(i)].value : nullptr;
+            }
+            apply_eye_calibration(profile_.eye_calibration.eyes[size_t(e)], v[0], v[1], v[2], v[3], v[4]);
+        }
+    }
+    if (plan.correction || plan.eye_cal)
+        raw = plan.scratch.data();
     const auto at = [&](uint32_t i) { return i < n ? raw[i] : Signal{}; };
     for (size_t i = 0; i < plan.items.size(); i++) {
         const Plan::Item &item = plan.items[i];

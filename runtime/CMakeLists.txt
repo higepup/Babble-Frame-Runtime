@@ -61,6 +61,7 @@ add_library(babble_core STATIC
     src/model/model_spec.cpp
     src/model/onnx_runner.cpp
     src/train/trainer.cpp
+    src/train/eye_calib.cpp
     src/model/postprocess/face_post.cpp
     src/model/postprocess/one_euro.cpp
     src/model/steamvr_gaze.cpp
@@ -94,6 +95,7 @@ add_library(babble_core STATIC
     src/ui/image.cpp
     src/ui/dashboard_view.cpp
     src/ui/dashboard.cpp
+    src/ui/gaze_target.cpp
     src/ui/vk_uploader.cpp
 )
 # The remap stage, the OSC router and the tuning web UI, with the web UI's files embedded into the binary.
@@ -225,6 +227,7 @@ if(BABBLE_TESTS)
         tests/test_onnx_runner.cpp
         tests/test_custom_face_model.cpp
         tests/test_trainer.cpp
+        tests/test_eye_calib.cpp
         tests/test_osc_router.cpp
         tests/test_web.cpp
     )
