@@ -14,12 +14,14 @@
 # stable one yet), downloads its tarball, checks it against the release's
 # .sha256, and runs the install.sh inside it: no sudo, nothing outside your
 # home folder. Updates after that come from the Babble tab in the SteamVR
-# dashboard. BABBLE_REPO and BABBLE_API_URL override where releases come from.
+# dashboard. BABBLE_REPO (owner/name or https://github.com/owner/name) and
+# BABBLE_API_URL override where releases come from.
 set -euo pipefail
 
 # The last line calls main(), so that an incomplete download does not run part of the script.
 main() {
   local repo="${BABBLE_REPO:-Project-Babble/Babble-Frame-Runtime}"
+  repo="${repo#https://github.com/}"; repo="${repo%/}"; repo="${repo%.git}"
   local api="${BABBLE_API_URL:-https://api.github.com/repos/${repo}/releases?per_page=30}"
   local want="" prerelease=0
   local install_args=()
@@ -29,7 +31,7 @@ main() {
       --prerelease) prerelease=1; shift ;;
       --dir) install_args+=(--dir "${2:?--dir needs a value}"); shift 2 ;;
       --no-restart) install_args+=(--no-restart); shift ;;
-      -h|--help) sed -n '2,19p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true; return 0 ;;
+      -h|--help) sed -n '2,20p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true; return 0 ;;
       *) echo "unknown option: $1" >&2; return 2 ;;
     esac
   done
